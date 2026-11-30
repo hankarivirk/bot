@@ -131,7 +131,7 @@ export function getBotConfig(): BotConfig {
   );
   const qrExtractTimeoutMs = Math.max(
     10_000,
-    Math.min(45_000, Math.floor(Number(process.env["QR_EXTRACT_TIMEOUT_MS"] ?? "24000") || 24000)),
+    Math.min(45_000, Math.floor(Number(process.env["QR_EXTRACT_TIMEOUT_MS"] ?? "30000") || 30000)),
   );
   const localPort = Number(process.env["PORT"] ?? "3000") || 3000;
 
