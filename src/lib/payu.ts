@@ -1,0 +1,1306 @@
+import { webcrypto } from "node:crypto";
+import QRCode from "qrcode";
+import jsQR from "jsqr";
+import { PNG } from "pngjs";
+import type { Browser, BrowserContext, Frame, Page } from "playwright";
+
+export type PayuEnv = "production" | "sandbox";
+
+export type PayuConfig = {
+  clientId: string;
+  clientSecret: string;
+  mid: string;
+  env: PayuEnv;
+  oauthScope: string;
+  websiteUrl: string;
+  productName: string;
+  customerEmailDomain: string;
+  enableQrExtractor: boolean;
+  qrExtractTimeoutMs: number;
+};
+
+export type PayuCustomerProfile = {
+  name: string;
+  email: string;
+  phone: string;
+};
+
+export type PayuOrderAndQrResult = {
+  ok: boolean;
+  invoiceNumber: string | null;
+  paymentLink: string | null;
+  upiUri: string | null;
+  qrPng: Uint8Array | null;
+  qrRemainingSec: number | null;
+  method: "api_upi" | "playwright_upi" | "playwright_qr_shot" | "payu_link" | "failed";
+  error?: string;
+};
+
+export type PayuStatusResult = {
+  ok: boolean;
+  paid: boolean;
+  status: string;
+  txnId: string | null;
+  raw: string;
+};
+
+const RANDOM_HANDLE_CHARS = "abcdefghjkmnpqrstuvwxyz23456789";
+
+function getPayuAccountsBase(env: PayuEnv): string {
+  return env === "sandbox" ? "https://uat-accounts.payu.in" : "https://accounts.payu.in";
+}
+
+function getPayuOneApiBase(env: PayuEnv): string {
+  return env === "sandbox" ? "https://uatoneapi.payu.in" : "https://oneapi.payu.in";
+}
+
+export function formatIstDateTime(date: Date): string {
+  const istMs = date.getTime() + 330 * 60 * 1000;
+  const d = new Date(istMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ` +
+    `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+  );
+}
+
+export function formatIstTimeShort(date: Date): string {
+  const istMs = date.getTime() + 330 * 60 * 1000;
+  const d = new Date(istMs);
+  let hh = d.getUTCHours();
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  const ampm = hh >= 12 ? "PM" : "AM";
+  hh = hh % 12 || 12;
+  return `${hh}:${mm} ${ampm} IST`;
+}
+
+// ============================================================================
+// 1. Auto Customer Profile (Phone from Telegram UserID, Email: Name -> Username -> Random)
+// ============================================================================
+function randomHandle(length = 6): string {
+  const bytes = webcrypto.getRandomValues(new Uint8Array(length));
+  let out = "";
+  for (let i = 0; i < length; i += 1) {
+    out += RANDOM_HANDLE_CHARS[(bytes[i] ?? 0) % RANDOM_HANDLE_CHARS.length];
+  }
+  return out;
+}
+
+function isPlainAsciiText(value: string | null | undefined): boolean {
+  if (typeof value !== "string" || !value.trim()) return false;
+  return !/[^\x20-\x7E]/.test(value.trim());
+}
+
+export function buildPhoneFromUserId(userId: string | number): string {
+  const digits = String(userId ?? "").replace(/\D/g, "");
+  if (/^[6-9]\d{9}$/.test(digits)) {
+    return digits;
+  }
+  const nineDigits = digits.padStart(9, "0").slice(-9);
+  return `9${nineDigits}`;
+}
+
+export function buildCustomerProfile(params: {
+  userId: string | number;
+  firstName?: string | null;
+  username?: string | null;
+  emailDomain?: string;
+}): PayuCustomerProfile {
+  const domain =
+    (params.emailDomain || "gmail.com")
+      .trim()
+      .replace(/^https?:\/\//i, "")
+      .replace(/\/.*$/, "") || "gmail.com";
+
+  // Clean ASCII Name
+  let name = "";
+  if (isPlainAsciiText(params.firstName)) {
+    const clean = (params.firstName ?? "")
+      .replace(/[^A-Za-z0-9 ]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 40);
+    if (clean.length >= 2) name = clean;
+  }
+  if (!name && params.username) {
+    const cleanU = params.username.replace(/[^A-Za-z0-9]+/g, "").slice(0, 30);
+    if (cleanU.length >= 2) name = cleanU;
+  }
+  if (!name) {
+    name = `Customer ${String(params.userId).slice(-4)}`;
+  }
+
+  // Email rule: Plain ASCII Name -> Telegram Username -> Random handle
+  let localPart = "";
+  if (isPlainAsciiText(params.firstName)) {
+    const cleanName = (params.firstName ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "")
+      .slice(0, 24);
+    if (cleanName.length >= 2) {
+      localPart = cleanName;
+    }
+  }
+  if (!localPart && params.username) {
+    const cleanUser = params.username
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "")
+      .slice(0, 24);
+    if (cleanUser.length >= 2) {
+      localPart = cleanUser;
+    }
+  }
+  if (!localPart) {
+    localPart = `user${randomHandle(6)}`;
+  }
+
+  const email = `${localPart}@${domain}`;
+  const phone = buildPhoneFromUserId(params.userId);
+  return { name, email, phone };
+}
+
+// ============================================================================
+// 2. PayU OneAPI OAuth2 Token Manager (Cached + Scope Auto-Negotiation)
+// ============================================================================
+let tokenCache: {
+  cacheKey: string;
+  accessToken: string;
+  expiresAtMs: number;
+  workingScope: string | null;
+} = {
+  cacheKey: "",
+  accessToken: "",
+  expiresAtMs: 0,
+  workingScope: null,
+};
+
+function buildPayuHeaders(cfg: PayuConfig, accessToken: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${accessToken}`,
+    merchantId: cfg.mid,
+    mid: cfg.mid,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+}
+
+export async function getPayuAccessToken(
+  cfg: PayuConfig,
+  forceRefresh = false,
+): Promise<string> {
+  const key = `${cfg.env}:${cfg.mid}:${cfg.clientId}`;
+  if (
+    !forceRefresh &&
+    tokenCache.cacheKey === key &&
+    tokenCache.accessToken &&
+    Date.now() < tokenCache.expiresAtMs - 180_000
+  ) {
+    return tokenCache.accessToken;
+  }
+
+  const scopesToTry: string[] = [];
+  if (tokenCache.cacheKey === key && tokenCache.workingScope !== null) {
+    scopesToTry.push(tokenCache.workingScope);
+  }
+  if (cfg.oauthScope && !scopesToTry.includes(cfg.oauthScope)) {
+    scopesToTry.push(cfg.oauthScope);
+  }
+  for (const fb of [
+    "create_payment_links read_payment_links update_payment_links",
+    "create_payment_links read_payment_links",
+    "",
+  ]) {
+    if (!scopesToTry.includes(fb)) scopesToTry.push(fb);
+  }
+
+  let lastErr = "PayU OAuth token request failed";
+  const accountsBase = getPayuAccountsBase(cfg.env);
+
+  for (const scope of scopesToTry) {
+    const form = new URLSearchParams();
+    form.set("grant_type", "client_credentials");
+    form.set("client_id", cfg.clientId);
+    form.set("client_secret", cfg.clientSecret);
+    if (scope) form.set("scope", scope);
+
+    const res = await fetch(`${accountsBase}/oauth/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: form.toString(),
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    const rawText = await res.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+
+    const token = typeof json?.["access_token"] === "string" ? json["access_token"] : "";
+    if (res.ok && token) {
+      const expiresIn = Number(json?.["expires_in"]) || 7200;
+      tokenCache = {
+        cacheKey: key,
+        accessToken: token,
+        expiresAtMs: Date.now() + expiresIn * 1000,
+        workingScope: scope,
+      };
+      return token;
+    }
+
+    lastErr = `HTTP ${res.status}: ${rawText.slice(0, 240)}`;
+    if (!/scope/i.test(rawText)) {
+      break;
+    }
+  }
+
+  throw new Error(`PayU OAuth failed — ${lastErr}`);
+}
+
+async function payuApiRequest(
+  cfg: PayuConfig,
+  method: "GET" | "POST" | "PUT",
+  apiPath: string,
+  bodyObj: Record<string, unknown> | null = null,
+  retryAuth = true,
+): Promise<{ ok: boolean; status: number; json: Record<string, unknown> | null; rawText: string }> {
+  const token = await getPayuAccessToken(cfg, false);
+  const url = `${getPayuOneApiBase(cfg.env)}${apiPath}`;
+
+  const res = await fetch(url, {
+    method,
+    headers: buildPayuHeaders(cfg, token),
+    ...(bodyObj !== null ? { body: JSON.stringify(bodyObj) } : {}),
+    signal: AbortSignal.timeout(18_000),
+  });
+
+  if (res.status === 401 && retryAuth) {
+    await getPayuAccessToken(cfg, true);
+    return payuApiRequest(cfg, method, apiPath, bodyObj, false);
+  }
+
+  const rawText = await res.text();
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = JSON.parse(rawText) as Record<string, unknown>;
+  } catch {
+    json = null;
+  }
+
+  return { ok: res.ok, status: res.status, json, rawText };
+}
+
+function deepFindString(
+  obj: unknown,
+  testFn: (s: string) => boolean,
+  depth = 0,
+): string | null {
+  if (!obj || depth > 7) return null;
+  if (typeof obj === "string") {
+    return testFn(obj) ? obj : null;
+  }
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      const hit = deepFindString(item, testFn, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof obj === "object") {
+    for (const val of Object.values(obj as Record<string, unknown>)) {
+      const hit = deepFindString(val, testFn, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export async function verifyPayuConnection(
+  cfg: PayuConfig,
+): Promise<{ ok: boolean; env: PayuEnv; mid: string; error?: string }> {
+  try {
+    const tok = await getPayuAccessToken(cfg, true);
+    return { ok: Boolean(tok), env: cfg.env, mid: cfg.mid };
+  } catch (err) {
+    return {
+      ok: false,
+      env: cfg.env,
+      mid: cfg.mid,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+// ============================================================================
+// 3. PayU Payment Link Creation, Status Verification & Expiry
+// ============================================================================
+export async function createPayuPaymentLink(
+  cfg: PayuConfig,
+  params: {
+    orderId: string;
+    amount: number;
+    quantity: number;
+    customer: PayuCustomerProfile;
+    expiresAt: Date;
+    userId: string | number;
+  },
+): Promise<{
+  ok: boolean;
+  invoiceNumber: string | null;
+  paymentLink: string | null;
+  directUpiUri: string | null;
+  error?: string;
+}> {
+  const cleanDesc = `${cfg.productName} (${params.quantity} ${params.quantity === 1 ? "Unit" : "Units"})`;
+  const returnUrl = `${cfg.websiteUrl.replace(/\/+$/, "")}/login`;
+
+  const payload: Record<string, unknown> = {
+    invoiceNumber: params.orderId,
+    subAmount: Number(params.amount),
+    description: cleanDesc.slice(0, 120),
+    source: "API",
+    isPartialPaymentAllowed: false,
+    currency: "INR",
+    expiryDate: formatIstDateTime(params.expiresAt),
+    customer: {
+      name: params.customer.name,
+      email: params.customer.email,
+      phone: params.customer.phone,
+    },
+    viaEmail: false,
+    viaSms: false,
+    successURL: returnUrl,
+    failureURL: returnUrl,
+    udf: {
+      udf1: params.orderId,
+      udf2: `u_${params.userId}`,
+    },
+  };
+
+  try {
+    const res = await payuApiRequest(cfg, "POST", "/payment-links", payload);
+    if (!res.ok || !res.json) {
+      return {
+        ok: false,
+        invoiceNumber: null,
+        paymentLink: null,
+        directUpiUri: null,
+        error: `PayU HTTP ${res.status}: ${res.rawText.slice(0, 240)}`,
+      };
+    }
+
+    const result = (res.json["result"] ?? res.json["data"] ?? res.json) as Record<string, unknown>;
+    const paymentLink =
+      (typeof result?.["paymentLink"] === "string" ? result["paymentLink"] : null) ||
+      (typeof result?.["payment_link"] === "string" ? result["payment_link"] : null) ||
+      (typeof result?.["url"] === "string" ? result["url"] : null) ||
+      deepFindString(result, (s) => /^https?:\/\/(pmny\.in|[^/\s]*payu\.in)/i.test(s));
+
+    if (!paymentLink) {
+      return {
+        ok: false,
+        invoiceNumber: null,
+        paymentLink: null,
+        directUpiUri: null,
+        error: `PayU returned no paymentLink: ${res.rawText.slice(0, 240)}`,
+      };
+    }
+
+    const invoiceNumber = String(
+      result?.["invoiceNumber"] ?? result?.["invoice_number"] ?? params.orderId,
+    ).trim();
+
+    const rawUpi = deepFindString(result, (s) => /upi:\/\/pay\?/i.test(s));
+    const directUpiUri = rawUpi ? normalizeUpiUri(rawUpi) : null;
+
+    return {
+      ok: true,
+      invoiceNumber,
+      paymentLink: paymentLink.trim(),
+      directUpiUri,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      invoiceNumber: null,
+      paymentLink: null,
+      directUpiUri: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function fetchPayuOrderStatus(
+  cfg: PayuConfig,
+  invoiceNumber: string,
+  expectedAmount: number,
+): Promise<PayuStatusResult> {
+  const safeInv = encodeURIComponent(invoiceNumber);
+  try {
+    const res = await payuApiRequest(cfg, "GET", `/payment-links/${safeInv}`);
+    if (!res.ok || !res.json) {
+      return {
+        ok: false,
+        paid: false,
+        status: `HTTP_${res.status}`,
+        txnId: null,
+        raw: res.rawText.slice(0, 2500),
+      };
+    }
+
+    const result = (res.json["result"] ?? res.json["data"] ?? res.json) as Record<string, unknown>;
+    const rawStatus = String(result?.["status"] ?? result?.["paymentStatus"] ?? "")
+      .trim()
+      .toLowerCase();
+    const totalPaid = Number(
+      result?.["totalAmountPaid"] ?? result?.["amountPaid"] ?? result?.["paidAmount"] ?? 0,
+    );
+
+    let paid =
+      ["paid", "completed", "captured", "success"].includes(rawStatus) ||
+      (Number.isFinite(totalPaid) && totalPaid > 0 && totalPaid >= expectedAmount - 0.01);
+
+    let txnId: string | null = (result?.["mihpayid"] ??
+      result?.["transactionId"] ??
+      result?.["txnId"] ??
+      result?.["bankRefNum"] ??
+      null) as string | null;
+
+    let txRaw = "";
+    if (paid || rawStatus === "active" || rawStatus === "partially paid" || !rawStatus) {
+      try {
+        const txRes = await payuApiRequest(cfg, "GET", `/payment-links/${safeInv}/txns`);
+        if (txRes.ok && txRes.json) {
+          txRaw = txRes.rawText;
+          const txResult = (txRes.json["result"] ?? txRes.json["data"] ?? txRes.json) as
+            | Record<string, unknown>
+            | unknown[];
+          const list: Record<string, unknown>[] = Array.isArray(txResult)
+            ? (txResult as Record<string, unknown>[])
+            : Array.isArray((txResult as Record<string, unknown>)?.["txns"])
+              ? ((txResult as Record<string, unknown>)["txns"] as Record<string, unknown>[])
+              : Array.isArray((txResult as Record<string, unknown>)?.["content"])
+                ? ((txResult as Record<string, unknown>)["content"] as Record<string, unknown>[])
+                : [];
+
+          const successTx = list.find((t) => {
+            const st = String(t?.["status"] ?? t?.["txnStatus"] ?? "").toLowerCase();
+            const amt = Number(t?.["amount"] ?? t?.["netAmountDebit"] ?? expectedAmount);
+            return (
+              ["success", "captured", "completed", "paid"].includes(st) &&
+              amt >= expectedAmount - 0.01
+            );
+          });
+
+          if (successTx) {
+            paid = true;
+            const candidate =
+              successTx["mihpayid"] ??
+              successTx["payuId"] ??
+              successTx["txnId"] ??
+              successTx["bankRefNum"];
+            if (candidate) txnId = String(candidate);
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    return {
+      ok: true,
+      paid,
+      status: paid ? "paid" : rawStatus || "pending",
+      txnId: txnId ? String(txnId) : null,
+      raw: txRaw ? `${res.rawText}\n--- TXNS ---\n${txRaw}` : res.rawText,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      paid: false,
+      status: "error",
+      txnId: null,
+      raw: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function expirePayuPaymentLink(
+  cfg: PayuConfig,
+  invoiceNumber: string,
+): Promise<boolean> {
+  const safeInv = encodeURIComponent(invoiceNumber);
+  try {
+    const r1 = await payuApiRequest(cfg, "PUT", `/payment-links/${safeInv}/status`, {
+      status: "inactive",
+    });
+    if (r1.ok) return true;
+    const r2 = await payuApiRequest(cfg, "PUT", `/payment-links/${safeInv}/status`, {
+      status: "expired",
+    });
+    return r2.ok;
+  } catch (err) {
+    console.warn(
+      "[payu] expirePayuPaymentLink failed:",
+      invoiceNumber,
+      err instanceof Error ? err.message : err,
+    );
+    return false;
+  }
+}
+
+// ============================================================================
+// 4. QR Encoding, Decoding (jsQR + Quiet-Zone Padding) & Verification Helpers
+// ============================================================================
+export async function renderUpiUriToPng(upiUri: string): Promise<Uint8Array> {
+  const buf = await QRCode.toBuffer(upiUri, {
+    type: "png",
+    width: 640,
+    margin: 4,
+    errorCorrectionLevel: "M",
+    color: {
+      dark: "#000000",
+      light: "#FFFFFF",
+    },
+  });
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function normalizeUpiUri(raw: string): string | null {
+  if (!raw || typeof raw !== "string") return null;
+
+  const tryExtract = (text: string): string | null => {
+    const cleaned = text
+      .replace(/\\u0026/gi, "&")
+      .replace(/\\u003d/gi, "=")
+      .replace(/\\u003f/gi, "?")
+      .replace(/\\\//g, "/")
+      .replace(/&amp;/gi, "&");
+    const match = cleaned.match(/upi:\/\/pay\?[^\s"'<>\\`]+/i);
+    if (!match) return null;
+    const uri = match[0].replace(/[),.;\]}]+$/, "");
+    if (!/[?&]pa=[^&]+/i.test(uri)) return null;
+    return uri;
+  };
+
+  const direct = tryExtract(raw);
+  if (direct) return direct;
+
+  const encMatch = raw.match(/upi%3A%2F%2Fpay%3F[^\s"'<>\\`]+/i);
+  if (encMatch) {
+    try {
+      const decoded = decodeURIComponent(encMatch[0]);
+      const hit = tryExtract(decoded);
+      if (hit) return hit;
+    } catch {
+      // ignore
+    }
+  }
+
+  const b64UpiMatch = raw.match(/dXBpOi8vcGF5P[A-Za-z0-9+/=_-]{20,}/);
+  if (b64UpiMatch) {
+    try {
+      const decoded = Buffer.from(b64UpiMatch[0], "base64").toString("utf8");
+      const hit = tryExtract(decoded);
+      if (hit) return hit;
+    } catch {
+      // ignore
+    }
+  }
+
+  return null;
+}
+
+function padPngWithWhiteBorder(rawPng: Uint8Array, padPx = 44): { png: PNG; bytes: Uint8Array } | null {
+  try {
+    const src = PNG.sync.read(Buffer.from(rawPng));
+    const dst = new PNG({ width: src.width + padPx * 2, height: src.height + padPx * 2 });
+    dst.data.fill(255);
+
+    for (let y = 0; y < src.height; y += 1) {
+      for (let x = 0; x < src.width; x += 1) {
+        const si = (y * src.width + x) << 2;
+        const di = ((y + padPx) * dst.width + (x + padPx)) << 2;
+        const a = (src.data[si + 3] ?? 255) / 255;
+        dst.data[di] = Math.round((src.data[si] ?? 0) * a + 255 * (1 - a));
+        dst.data[di + 1] = Math.round((src.data[si + 1] ?? 0) * a + 255 * (1 - a));
+        dst.data[di + 2] = Math.round((src.data[si + 2] ?? 0) * a + 255 * (1 - a));
+        dst.data[di + 3] = 255;
+      }
+    }
+
+    const buf = PNG.sync.write(dst);
+    return {
+      png: dst,
+      bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function decodeUpiQrFromPng(rawPng: Uint8Array): { upiUri: string | null; paddedBytes: Uint8Array | null } {
+  const padded = padPngWithWhiteBorder(rawPng, 44);
+  if (!padded) return { upiUri: null, paddedBytes: null };
+
+  try {
+    const decoded = jsQR(
+      new Uint8ClampedArray(padded.png.data),
+      padded.png.width,
+      padded.png.height,
+      { inversionAttempts: "attemptBoth" },
+    );
+    if (decoded?.data) {
+      const upi = normalizeUpiUri(decoded.data);
+      if (upi) {
+        return { upiUri: upi, paddedBytes: padded.bytes };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return { upiUri: null, paddedBytes: padded.bytes };
+}
+
+function isRealBlackWhiteQrPng(rawPng: Uint8Array): boolean {
+  try {
+    const png = PNG.sync.read(Buffer.from(rawPng));
+    if (png.width < 100 || png.height < 100) return false;
+    const ratio = png.width / png.height;
+    if (ratio < 0.78 || ratio > 1.28) return false;
+
+    let dark = 0;
+    let light = 0;
+    let colored = 0;
+    const total = png.width * png.height;
+    for (let i = 0; i < png.data.length; i += 4) {
+      const r = png.data[i] ?? 255;
+      const g = png.data[i + 1] ?? 255;
+      const b = png.data[i + 2] ?? 255;
+      const a = png.data[i + 3] ?? 255;
+      if (a < 60) {
+        light += 1;
+        continue;
+      }
+      if (r < 95 && g < 95 && b < 95) dark += 1;
+      else if (r > 195 && g > 195 && b > 195) light += 1;
+      if (Math.max(r, g, b) - Math.min(r, g, b) > 55) colored += 1;
+    }
+    const darkRatio = dark / total;
+    const lightRatio = light / total;
+    const coloredRatio = colored / total;
+    return darkRatio >= 0.08 && darkRatio <= 0.65 && lightRatio >= 0.25 && coloredRatio <= 0.14;
+  } catch {
+    return false;
+  }
+}
+
+// ============================================================================
+// 5. Playwright Persistent Browser Pool + Exact 3-Screen PayU UPI QR Capture
+// ============================================================================
+let browserInstance: Browser | null = null;
+let browserLaunchPromise: Promise<Browser> | null = null;
+let browserIdleTimer: ReturnType<typeof setTimeout> | null = null;
+const MAX_CONCURRENT_CAPTURES = 2;
+let activeCaptures = 0;
+const captureWaiters: Array<() => void> = [];
+
+function resetBrowserIdleTimer(): void {
+  if (browserIdleTimer) clearTimeout(browserIdleTimer);
+  browserIdleTimer = setTimeout(() => {
+    if (activeCaptures === 0 && browserInstance) {
+      void closePayuBrowser();
+    }
+  }, 180_000);
+}
+
+async function getPlaywrightBrowser(): Promise<Browser> {
+  if (browserInstance && browserInstance.isConnected()) {
+    return browserInstance;
+  }
+  if (!browserLaunchPromise) {
+    browserLaunchPromise = (async () => {
+      const { chromium } = await import("playwright");
+      const b = await chromium.launch({
+        headless: true,
+        args: [
+          "--no-sandbox",
+          "--disable-setuid-sandbox",
+          "--disable-dev-shm-usage",
+          "--disable-gpu",
+          "--disable-extensions",
+          "--no-first-run",
+          "--no-zygote",
+        ],
+      });
+      b.on("disconnected", () => {
+        if (browserInstance === b) browserInstance = null;
+      });
+      browserInstance = b;
+      return b;
+    })().finally(() => {
+      browserLaunchPromise = null;
+    });
+  }
+  return browserLaunchPromise;
+}
+
+export async function closePayuBrowser(): Promise<void> {
+  if (browserIdleTimer) {
+    clearTimeout(browserIdleTimer);
+    browserIdleTimer = null;
+  }
+  const b = browserInstance;
+  browserInstance = null;
+  if (b) {
+    try {
+      await b.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function acquireCaptureSlot(): Promise<void> {
+  if (activeCaptures < MAX_CONCURRENT_CAPTURES) {
+    activeCaptures += 1;
+    if (browserIdleTimer) {
+      clearTimeout(browserIdleTimer);
+      browserIdleTimer = null;
+    }
+    return;
+  }
+  await new Promise<void>((resolve) => captureWaiters.push(resolve));
+  activeCaptures += 1;
+  if (browserIdleTimer) {
+    clearTimeout(browserIdleTimer);
+    browserIdleTimer = null;
+  }
+}
+
+function releaseCaptureSlot(): void {
+  activeCaptures = Math.max(0, activeCaptures - 1);
+  const next = captureWaiters.shift();
+  if (next) {
+    next();
+  } else {
+    resetBrowserIdleTimer();
+  }
+}
+
+async function readCountdownFromFrames(frames: Frame[]): Promise<number | null> {
+  for (const frame of frames) {
+    try {
+      const txt = await frame.evaluate(() => document.body?.innerText || "");
+      const m = txt.match(/Scan\s+QR\s+Code\s+in\s+(\d{1,2}):(\d{2})/i);
+      if (m?.[1] && m[2]) {
+        const secs = Number.parseInt(m[1], 10) * 60 + Number.parseInt(m[2], 10);
+        if (Number.isFinite(secs) && secs >= 30 && secs <= 600) {
+          return secs;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+async function isOnPayuQrScreen(frames: Frame[]): Promise<boolean> {
+  for (const frame of frames) {
+    try {
+      const hit = await frame.evaluate(() => {
+        const t = document.body?.innerText || "";
+        return /Pay\s+through\s+UPI\s+QR\s+Code|Scan\s+QR\s+Code\s+in/i.test(t);
+      });
+      if (hit) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+async function tryCompleteScreen1Invoice(
+  page: Page,
+  frames: Frame[],
+  customer: PayuCustomerProfile,
+): Promise<boolean> {
+  for (const frame of frames) {
+    try {
+      const makeBtn = frame
+        .locator(
+          'button:has-text("MAKE PAYMENT"), button:has-text("Make Payment"), button:has-text("Pay Now"), input[type="submit"][value*="Payment" i]',
+        )
+        .first();
+      if (!(await makeBtn.isVisible({ timeout: 350 }).catch(() => false))) {
+        continue;
+      }
+
+      const phoneInput = frame
+        .locator('input[placeholder*="Phone" i], input[name*="phone" i], input[type="tel"]')
+        .first();
+      if (await phoneInput.isVisible({ timeout: 300 }).catch(() => false)) {
+        const curPhone = (await phoneInput.inputValue().catch(() => "")).trim();
+        if (!curPhone) {
+          await phoneInput.fill(customer.phone).catch(() => {});
+        }
+      }
+
+      const emailInput = frame
+        .locator('input[placeholder*="email" i], input[name*="email" i], input[type="email"]')
+        .first();
+      if (await emailInput.isVisible({ timeout: 300 }).catch(() => false)) {
+        const curEmail = (await emailInput.inputValue().catch(() => "")).trim();
+        if (!curEmail) {
+          await emailInput.fill(customer.email).catch(() => {});
+        }
+      }
+
+      const prevUrl = page.url();
+      console.log(`[payu-qr] Screen 1 detected (${prevUrl}), clicking MAKE PAYMENT...`);
+      await makeBtn.click({ timeout: 3000, force: true }).catch(() => {});
+
+      await page
+        .waitForURL((u) => u.href !== prevUrl, { timeout: 9_000 })
+        .catch(() => {});
+      await page.waitForLoadState("domcontentloaded", { timeout: 6_000 }).catch(() => {});
+      await page.waitForTimeout(1000);
+      console.log(`[payu-qr] After MAKE PAYMENT -> ${page.url()}`);
+      return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+async function tryClickUpiOptionOnScreen2(frames: Frame[]): Promise<boolean> {
+  for (const frame of frames) {
+    try {
+      const hasCheckoutOptions = await frame.evaluate(() => {
+        const t = document.body?.innerText || "";
+        return /ALL\s+PAYMENT\s+OPTIONS|Cards\s*\(Credit\/Debit\)|Net\s+Banking/i.test(t);
+      });
+      if (!hasCheckoutOptions) continue;
+
+      const clickedByDom = await frame.evaluate(() => {
+        const nodes = Array.from(
+          document.querySelectorAll<HTMLElement>("button, div, li, a, span, p"),
+        );
+        const exactMatches = nodes.filter((el) => {
+          const text = (el.innerText || el.textContent || "").trim();
+          if (text !== "UPI") return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width > 12 && rect.height > 10 && rect.width < 900 && rect.height < 140;
+        });
+
+        for (const el of exactMatches) {
+          const clickable =
+            el.closest<HTMLElement>('button, [role="button"], li, a') || el.parentElement || el;
+          clickable.click();
+          return true;
+        }
+        return false;
+      });
+
+      if (clickedByDom) {
+        console.log("[payu-qr] Screen 2: clicked UPI payment option (DOM exact)");
+        return true;
+      }
+
+      for (const sel of [
+        'div:has-text("UPI"):not(:has-text("Cards")):not(:has-text("Net Banking"))',
+        'button:has-text("UPI")',
+        'li:has-text("UPI")',
+        'text=/^\\s*UPI\\s*$/',
+      ]) {
+        const loc = frame.locator(sel).first();
+        if (await loc.isVisible({ timeout: 350 }).catch(() => false)) {
+          await loc.click({ timeout: 2000, force: true }).catch(() => {});
+          console.log(`[payu-qr] Screen 2: clicked UPI payment option (${sel})`);
+          return true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+async function extractQrFromScreen3(
+  frames: Frame[],
+): Promise<{ upiUri: string | null; qrPng: Uint8Array | null }> {
+  for (const frame of frames) {
+    try {
+      const domData = await frame.evaluate(() => {
+        const upiLinks: string[] = [];
+        const dataUrls: string[] = [];
+
+        document.querySelectorAll("a[href], [data-upi], [data-qr]").forEach((el) => {
+          for (const attr of ["href", "data-upi", "data-qr"]) {
+            const v = el.getAttribute(attr);
+            if (v && /upi:\/\/pay\?/i.test(v)) upiLinks.push(v);
+          }
+        });
+
+        document.querySelectorAll("img").forEach((img) => {
+          const src = img.getAttribute("src") || "";
+          const r = img.getBoundingClientRect();
+          if (src.startsWith("data:image/png;base64,") && r.width >= 95 && r.height >= 95) {
+            dataUrls.push(src);
+          }
+        });
+
+        document.querySelectorAll("canvas").forEach((c) => {
+          try {
+            const r = c.getBoundingClientRect();
+            if (r.width >= 95 && r.height >= 95 && r.width <= 600) {
+              dataUrls.push(c.toDataURL("image/png"));
+            }
+          } catch {
+            // ignore tainted canvas
+          }
+        });
+
+        return { upiLinks, dataUrls };
+      });
+
+      for (const link of domData.upiLinks) {
+        const upi = normalizeUpiUri(link);
+        if (upi) return { upiUri: upi, qrPng: null };
+      }
+
+      for (const dataUrl of domData.dataUrls) {
+        const m = dataUrl.match(/^data:image\/png;base64,(.+)$/i);
+        if (!m?.[1]) continue;
+        const raw = new Uint8Array(Buffer.from(m[1], "base64"));
+        const dec = decodeUpiQrFromPng(raw);
+        if (dec.upiUri) return { upiUri: dec.upiUri, qrPng: null };
+        if (dec.paddedBytes && isRealBlackWhiteQrPng(dec.paddedBytes)) {
+          return { upiUri: null, qrPng: dec.paddedBytes };
+        }
+      }
+
+      const els = frame.locator("svg, canvas, img");
+      const count = await els.count().catch(() => 0);
+      let bestVerifiedShot: Uint8Array | null = null;
+
+      for (let i = 0; i < Math.min(count, 45); i += 1) {
+        try {
+          const el = els.nth(i);
+          const box = await el.boundingBox();
+          if (!box) continue;
+          const ratio = box.width / Math.max(1, box.height);
+          if (box.width >= 110 && box.width <= 480 && ratio >= 0.8 && ratio <= 1.25) {
+            const shotBuf = await el.screenshot({ type: "png" });
+            const raw = new Uint8Array(shotBuf.buffer, shotBuf.byteOffset, shotBuf.byteLength);
+            const dec = decodeUpiQrFromPng(raw);
+            if (dec.upiUri) {
+              return { upiUri: dec.upiUri, qrPng: null };
+            }
+            if (!bestVerifiedShot && dec.paddedBytes && isRealBlackWhiteQrPng(dec.paddedBytes)) {
+              bestVerifiedShot = dec.paddedBytes;
+            }
+          }
+        } catch {
+          // continue
+        }
+      }
+
+      if (bestVerifiedShot) {
+        return { upiUri: null, qrPng: bestVerifiedShot };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { upiUri: null, qrPng: null };
+}
+
+async function capturePayuUpiQrViaPlaywright(
+  cfg: PayuConfig,
+  paymentLink: string,
+  customer: PayuCustomerProfile,
+): Promise<{
+  upiUri: string | null;
+  qrPng: Uint8Array | null;
+  qrRemainingSec: number | null;
+  method: "playwright_upi" | "playwright_qr_shot" | "payu_link";
+}> {
+  await acquireCaptureSlot();
+  let context: BrowserContext | null = null;
+  let page: Page | null = null;
+
+  try {
+    const browser = await getPlaywrightBrowser();
+    context = await browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      deviceScaleFactor: 2,
+      locale: "en-IN",
+      timezoneId: "Asia/Kolkata",
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    });
+    page = await context.newPage();
+
+    let sniffedUpiUri: string | null = null;
+    let sniffedQrPng: Uint8Array | null = null;
+
+    page.on("response", async (response) => {
+      if (sniffedUpiUri) return;
+      try {
+        const ct = (response.headers()["content-type"] || "").toLowerCase();
+        if (ct.includes("image/png")) {
+          const body = await response.body();
+          if (body.length >= 400 && body.length <= 200_000) {
+            const raw = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+            const dec = decodeUpiQrFromPng(raw);
+            if (dec.upiUri) {
+              sniffedUpiUri = dec.upiUri;
+              console.log("[payu-qr] Decoded upi://pay URI from network PNG!");
+            } else if (!sniffedQrPng && dec.paddedBytes && isRealBlackWhiteQrPng(dec.paddedBytes)) {
+              sniffedQrPng = dec.paddedBytes;
+            }
+          }
+          return;
+        }
+
+        if (ct.includes("json") || ct.includes("text") || ct.includes("javascript")) {
+          const txt = await response.text();
+          const upi = normalizeUpiUri(txt);
+          if (upi) {
+            sniffedUpiUri = upi;
+            console.log("[payu-qr] Sniffed upi://pay URI from network response!");
+            return;
+          }
+          const b64Img = txt.match(/data:image\/png;base64,([A-Za-z0-9+/=]{120,})/i);
+          if (b64Img?.[1]) {
+            const raw = new Uint8Array(Buffer.from(b64Img[1], "base64"));
+            const dec = decodeUpiQrFromPng(raw);
+            if (dec.upiUri) {
+              sniffedUpiUri = dec.upiUri;
+              console.log("[payu-qr] Decoded upi://pay URI from JSON base64 PNG!");
+            } else if (!sniffedQrPng && dec.paddedBytes && isRealBlackWhiteQrPng(dec.paddedBytes)) {
+              sniffedQrPng = dec.paddedBytes;
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    await page.goto(paymentLink, {
+      waitUntil: "domcontentloaded",
+      timeout: Math.min(14_000, cfg.qrExtractTimeoutMs),
+    });
+
+    const deadline = Date.now() + cfg.qrExtractTimeoutMs;
+    let screen1Clicks = 0;
+    let screen2Clicks = 0;
+    let detectedRemainingSec: number | null = null;
+
+    while (Date.now() < deadline) {
+      if (sniffedUpiUri) {
+        const frames = page.frames();
+        detectedRemainingSec = detectedRemainingSec ?? (await readCountdownFromFrames(frames));
+        return {
+          upiUri: sniffedUpiUri,
+          qrPng: await renderUpiUriToPng(sniffedUpiUri),
+          qrRemainingSec: detectedRemainingSec,
+          method: "playwright_upi",
+        };
+      }
+
+      const frames = page.frames();
+
+      if (await isOnPayuQrScreen(frames)) {
+        detectedRemainingSec = detectedRemainingSec ?? (await readCountdownFromFrames(frames));
+        await page.waitForTimeout(450);
+
+        if (sniffedUpiUri) {
+          return {
+            upiUri: sniffedUpiUri,
+            qrPng: await renderUpiUriToPng(sniffedUpiUri),
+            qrRemainingSec: detectedRemainingSec,
+            method: "playwright_upi",
+          };
+        }
+
+        const extracted = await extractQrFromScreen3(page.frames());
+        if (extracted.upiUri) {
+          console.log("[payu-qr] Extracted verified upi://pay URI from Screen 3 DOM!");
+          return {
+            upiUri: extracted.upiUri,
+            qrPng: await renderUpiUriToPng(extracted.upiUri),
+            qrRemainingSec: detectedRemainingSec,
+            method: "playwright_upi",
+          };
+        }
+        if (extracted.qrPng) {
+          console.log("[payu-qr] Captured verified PayU UPI QR image from Screen 3!");
+          return {
+            upiUri: null,
+            qrPng: extracted.qrPng,
+            qrRemainingSec: detectedRemainingSec,
+            method: "playwright_qr_shot",
+          };
+        }
+        if (sniffedQrPng) {
+          return {
+            upiUri: null,
+            qrPng: sniffedQrPng,
+            qrRemainingSec: detectedRemainingSec,
+            method: "playwright_qr_shot",
+          };
+        }
+      }
+
+      if (screen1Clicks < 2) {
+        const didScreen1 = await tryCompleteScreen1Invoice(page, frames, customer);
+        if (didScreen1) {
+          screen1Clicks += 1;
+          continue;
+        }
+      }
+
+      if (screen2Clicks < 3) {
+        const didScreen2 = await tryClickUpiOptionOnScreen2(frames);
+        if (didScreen2) {
+          screen2Clicks += 1;
+          await page.waitForTimeout(1100);
+          continue;
+        }
+      }
+
+      await page.waitForTimeout(450);
+    }
+
+    if (sniffedUpiUri) {
+      return {
+        upiUri: sniffedUpiUri,
+        qrPng: await renderUpiUriToPng(sniffedUpiUri),
+        qrRemainingSec: detectedRemainingSec,
+        method: "playwright_upi",
+      };
+    }
+
+    try {
+      const finalUrl = page.url();
+      const snippet = await page.evaluate(() =>
+        (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 260),
+      );
+      console.warn(`[payu-qr] Timeout without UPI QR. url=${finalUrl} text=${snippet}`);
+    } catch {
+      // ignore
+    }
+
+    return {
+      upiUri: null,
+      qrPng: null,
+      qrRemainingSec: null,
+      method: "payu_link",
+    };
+  } catch (err) {
+    console.error("[payu-qr] Capture error:", err instanceof Error ? err.message : String(err));
+    return {
+      upiUri: null,
+      qrPng: null,
+      qrRemainingSec: null,
+      method: "payu_link",
+    };
+  } finally {
+    if (page) await page.close().catch(() => {});
+    if (context) await context.close().catch(() => {});
+    releaseCaptureSlot();
+  }
+}
+
+// ============================================================================
+// 6. Unified PayU Order + Direct Scannable UPI QR Flow
+// ============================================================================
+export async function createPayuOrderAndQr(
+  cfg: PayuConfig,
+  params: {
+    orderId: string;
+    amount: number;
+    quantity: number;
+    userId: string | number;
+    firstName?: string | null;
+    username?: string | null;
+    expiresAt: Date;
+  },
+): Promise<PayuOrderAndQrResult> {
+  const customer = buildCustomerProfile({
+    userId: params.userId,
+    firstName: params.firstName,
+    username: params.username,
+    emailDomain: cfg.customerEmailDomain,
+  });
+
+  const created = await createPayuPaymentLink(cfg, {
+    orderId: params.orderId,
+    amount: params.amount,
+    quantity: params.quantity,
+    customer,
+    expiresAt: params.expiresAt,
+    userId: params.userId,
+  });
+
+  if (!created.ok || !created.paymentLink || !created.invoiceNumber) {
+    return {
+      ok: false,
+      invoiceNumber: null,
+      paymentLink: null,
+      upiUri: null,
+      qrPng: null,
+      qrRemainingSec: null,
+      method: "failed",
+      error: created.error ?? "PayU link creation failed",
+    };
+  }
+
+  if (created.directUpiUri) {
+    return {
+      ok: true,
+      invoiceNumber: created.invoiceNumber,
+      paymentLink: created.paymentLink,
+      upiUri: created.directUpiUri,
+      qrPng: await renderUpiUriToPng(created.directUpiUri),
+      qrRemainingSec: null,
+      method: "api_upi",
+    };
+  }
+
+  if (cfg.enableQrExtractor) {
+    const cap = await capturePayuUpiQrViaPlaywright(cfg, created.paymentLink, customer);
+    return {
+      ok: true,
+      invoiceNumber: created.invoiceNumber,
+      paymentLink: created.paymentLink,
+      upiUri: cap.upiUri,
+      qrPng: cap.qrPng,
+      qrRemainingSec: cap.qrRemainingSec,
+      method: cap.method,
+    };
+  }
+
+  return {
+    ok: true,
+    invoiceNumber: created.invoiceNumber,
+    paymentLink: created.paymentLink,
+    upiUri: null,
+    qrPng: null,
+    qrRemainingSec: null,
+    method: "payu_link",
+  };
+}
