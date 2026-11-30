@@ -1,8 +1,43 @@
 import { webcrypto } from "node:crypto";
-import QRCode from "qrcode";
-import jsQR from "jsqr";
-import { PNG } from "pngjs";
-import type { Browser, BrowserContext, Frame, Page } from "playwright";
+import { createRequire } from "node:module";
+import { toBuffer as qrToBuffer } from "qrcode";
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type Frame,
+  type Page,
+  type Response as PwResponse,
+} from "playwright";
+
+// Load CJS packages cleanly under NodeNext ESM + strict TypeScript (avoids TS2349 & @types/pngjs Buffer clashes)
+const cjsRequire = createRequire(import.meta.url);
+
+type JsQrFn = (
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options?: { inversionAttempts?: "dontInvert" | "onlyInvert" | "attemptBoth" | "invertFirst" },
+) => { data: string } | null;
+
+type PngImage = {
+  width: number;
+  height: number;
+  data: Buffer;
+};
+
+type PngConstructor = {
+  new (opts: { width: number; height: number }): PngImage;
+  sync: {
+    read(buffer: Buffer): PngImage;
+    write(png: PngImage): Buffer;
+  };
+};
+
+const rawJsQr = cjsRequire("jsqr") as JsQrFn | { default?: JsQrFn };
+const decodeJsQr: JsQrFn =
+  typeof rawJsQr === "function" ? rawJsQr : (rawJsQr.default as JsQrFn);
+const { PNG } = cjsRequire("pngjs") as { PNG: PngConstructor };
 
 export type PayuEnv = "production" | "sandbox";
 
@@ -112,7 +147,6 @@ export function buildCustomerProfile(params: {
       .replace(/^https?:\/\//i, "")
       .replace(/\/.*$/, "") || "gmail.com";
 
-  // Clean ASCII Name
   let name = "";
   if (isPlainAsciiText(params.firstName)) {
     const clean = (params.firstName ?? "")
@@ -130,7 +164,6 @@ export function buildCustomerProfile(params: {
     name = `Customer ${String(params.userId).slice(-4)}`;
   }
 
-  // Email rule: Plain ASCII Name -> Telegram Username -> Random handle
   let localPart = "";
   if (isPlainAsciiText(params.firstName)) {
     const cleanName = (params.firstName ?? "")
@@ -178,7 +211,6 @@ function buildPayuHeaders(cfg: PayuConfig, accessToken: string): Record<string, 
   return {
     Authorization: `Bearer ${accessToken}`,
     merchantId: cfg.mid,
-    mid: cfg.mid,
     "Content-Type": "application/json",
     Accept: "application/json",
   };
@@ -206,8 +238,8 @@ export async function getPayuAccessToken(
     scopesToTry.push(cfg.oauthScope);
   }
   for (const fb of [
-    "create_payment_links read_payment_links update_payment_links",
     "create_payment_links read_payment_links",
+    "create_payment_links read_payment_links update_payment_links",
     "",
   ]) {
     if (!scopesToTry.includes(fb)) scopesToTry.push(fb);
@@ -339,6 +371,36 @@ export async function verifyPayuConnection(
 // ============================================================================
 // 3. PayU Payment Link Creation, Status Verification & Expiry
 // ============================================================================
+function extractLinkFromPayuResponse(json: Record<string, unknown> | null): {
+  paymentLink: string | null;
+  invoiceNumber: string | null;
+  directUpiUri: string | null;
+} {
+  if (!json) return { paymentLink: null, invoiceNumber: null, directUpiUri: null };
+  const result = (json["result"] ?? json["data"] ?? json) as Record<string, unknown>;
+  const paymentLink =
+    (typeof result?.["paymentLink"] === "string" ? result["paymentLink"] : null) ||
+    (typeof result?.["payment_link"] === "string" ? result["payment_link"] : null) ||
+    (typeof result?.["url"] === "string" ? result["url"] : null) ||
+    deepFindString(result, (s) => /^https?:\/\/(pmny\.in|[^/\s]*payu\.in)/i.test(s));
+
+  const invoiceNumber =
+    typeof result?.["invoiceNumber"] === "string"
+      ? result["invoiceNumber"].trim()
+      : typeof result?.["invoice_number"] === "string"
+        ? result["invoice_number"].trim()
+        : null;
+
+  const rawUpi = deepFindString(result, (s) => /upi:\/\/pay\?/i.test(s));
+  const directUpiUri = rawUpi ? normalizeUpiUri(rawUpi) : null;
+
+  return {
+    paymentLink: paymentLink ? paymentLink.trim() : null,
+    invoiceNumber,
+    directUpiUri,
+  };
+}
+
 export async function createPayuPaymentLink(
   cfg: PayuConfig,
   params: {
@@ -358,15 +420,17 @@ export async function createPayuPaymentLink(
 }> {
   const cleanDesc = `${cfg.productName} (${params.quantity} ${params.quantity === 1 ? "Unit" : "Units"})`;
   const returnUrl = `${cfg.websiteUrl.replace(/\/+$/, "")}/login`;
+  const numericAmount = Number.isInteger(params.amount)
+    ? params.amount
+    : Math.round(params.amount * 100) / 100;
 
-  const payload: Record<string, unknown> = {
-    invoiceNumber: params.orderId,
-    subAmount: Number(params.amount),
+  // Exact proven PayU OneAPI body (with trailing slash `/payment-links/` + safe fallbacks if PayU rejects expiryDate)
+  const baseBody: Record<string, unknown> = {
+    subAmount: numericAmount,
+    isPartialPaymentAllowed: false,
     description: cleanDesc.slice(0, 120),
     source: "API",
-    isPartialPaymentAllowed: false,
     currency: "INR",
-    expiryDate: formatIstDateTime(params.expiresAt),
     customer: {
       name: params.customer.name,
       email: params.customer.email,
@@ -382,47 +446,58 @@ export async function createPayuPaymentLink(
     },
   };
 
+  const attempts: Record<string, unknown>[] = [
+    // Attempt 1: Full payload with invoiceNumber + expiryDate
+    {
+      ...baseBody,
+      invoiceNumber: params.orderId,
+      expiryDate: formatIstDateTime(params.expiresAt),
+    },
+    // Attempt 2: Without expiryDate (exact fallback from live-tested PayU script!)
+    {
+      ...baseBody,
+      invoiceNumber: params.orderId,
+    },
+    // Attempt 3: Minimal payload (lets PayU assign its own invoiceNumber)
+    {
+      subAmount: numericAmount,
+      isPartialPaymentAllowed: false,
+      description: cleanDesc.slice(0, 120),
+      source: "API",
+      viaEmail: false,
+      viaSms: false,
+      customer: {
+        name: params.customer.name,
+        email: params.customer.email,
+        phone: params.customer.phone,
+      },
+    },
+  ];
+
+  let lastError = "PayU link creation failed";
+
   try {
-    const res = await payuApiRequest(cfg, "POST", "/payment-links", payload);
-    if (!res.ok || !res.json) {
-      return {
-        ok: false,
-        invoiceNumber: null,
-        paymentLink: null,
-        directUpiUri: null,
-        error: `PayU HTTP ${res.status}: ${res.rawText.slice(0, 240)}`,
-      };
+    for (const payload of attempts) {
+      const res = await payuApiRequest(cfg, "POST", "/payment-links/", payload);
+      const parsed = extractLinkFromPayuResponse(res.json);
+      if (res.ok && parsed.paymentLink) {
+        return {
+          ok: true,
+          invoiceNumber: parsed.invoiceNumber || params.orderId,
+          paymentLink: parsed.paymentLink,
+          directUpiUri: parsed.directUpiUri,
+        };
+      }
+      lastError = `PayU HTTP ${res.status}: ${res.rawText.slice(0, 240)}`;
+      console.warn("[payu] Create link attempt failed, trying fallback:", lastError);
     }
-
-    const result = (res.json["result"] ?? res.json["data"] ?? res.json) as Record<string, unknown>;
-    const paymentLink =
-      (typeof result?.["paymentLink"] === "string" ? result["paymentLink"] : null) ||
-      (typeof result?.["payment_link"] === "string" ? result["payment_link"] : null) ||
-      (typeof result?.["url"] === "string" ? result["url"] : null) ||
-      deepFindString(result, (s) => /^https?:\/\/(pmny\.in|[^/\s]*payu\.in)/i.test(s));
-
-    if (!paymentLink) {
-      return {
-        ok: false,
-        invoiceNumber: null,
-        paymentLink: null,
-        directUpiUri: null,
-        error: `PayU returned no paymentLink: ${res.rawText.slice(0, 240)}`,
-      };
-    }
-
-    const invoiceNumber = String(
-      result?.["invoiceNumber"] ?? result?.["invoice_number"] ?? params.orderId,
-    ).trim();
-
-    const rawUpi = deepFindString(result, (s) => /upi:\/\/pay\?/i.test(s));
-    const directUpiUri = rawUpi ? normalizeUpiUri(rawUpi) : null;
 
     return {
-      ok: true,
-      invoiceNumber,
-      paymentLink: paymentLink.trim(),
-      directUpiUri,
+      ok: false,
+      invoiceNumber: null,
+      paymentLink: null,
+      directUpiUri: null,
+      error: lastError,
     };
   } catch (err) {
     return {
@@ -454,16 +529,25 @@ export async function fetchPayuOrderStatus(
     }
 
     const result = (res.json["result"] ?? res.json["data"] ?? res.json) as Record<string, unknown>;
-    const rawStatus = String(result?.["status"] ?? result?.["paymentStatus"] ?? "")
+    const rawStatus = String(result?.["paymentStatus"] ?? result?.["status"] ?? "")
       .trim()
       .toLowerCase();
-    const totalPaid = Number(
-      result?.["totalAmountPaid"] ?? result?.["amountPaid"] ?? result?.["paidAmount"] ?? 0,
+    const amountStatus = String(result?.["amountStatus"] ?? "")
+      .trim()
+      .toUpperCase();
+    const totalCollected = Number(
+      result?.["totalAmountCollected"] ??
+        result?.["totalAmountPaid"] ??
+        result?.["amountPaid"] ??
+        result?.["paidAmount"] ??
+        0,
     );
 
+    // Matches exact live-verified PayU OneAPI response fields (paymentStatus=paid, amountStatus=FULLY_PAID, totalAmountCollected)
     let paid =
       ["paid", "completed", "captured", "success"].includes(rawStatus) ||
-      (Number.isFinite(totalPaid) && totalPaid > 0 && totalPaid >= expectedAmount - 0.01);
+      amountStatus === "FULLY_PAID" ||
+      (Number.isFinite(totalCollected) && totalCollected > 0 && totalCollected >= expectedAmount - 0.01);
 
     let txnId: string | null = (result?.["mihpayid"] ??
       result?.["transactionId"] ??
@@ -472,7 +556,7 @@ export async function fetchPayuOrderStatus(
       null) as string | null;
 
     let txRaw = "";
-    if (paid || rawStatus === "active" || rawStatus === "partially paid" || !rawStatus) {
+    if (!paid || !txnId) {
       try {
         const txRes = await payuApiRequest(cfg, "GET", `/payment-links/${safeInv}/txns`);
         if (txRes.ok && txRes.json) {
@@ -515,7 +599,7 @@ export async function fetchPayuOrderStatus(
     return {
       ok: true,
       paid,
-      status: paid ? "paid" : rawStatus || "pending",
+      status: paid ? "paid" : rawStatus || amountStatus || "pending",
       txnId: txnId ? String(txnId) : null,
       raw: txRaw ? `${res.rawText}\n--- TXNS ---\n${txRaw}` : res.rawText,
     };
@@ -544,12 +628,7 @@ export async function expirePayuPaymentLink(
       status: "expired",
     });
     return r2.ok;
-  } catch (err) {
-    console.warn(
-      "[payu] expirePayuPaymentLink failed:",
-      invoiceNumber,
-      err instanceof Error ? err.message : err,
-    );
+  } catch {
     return false;
   }
 }
@@ -558,7 +637,7 @@ export async function expirePayuPaymentLink(
 // 4. QR Encoding, Decoding (jsQR + Quiet-Zone Padding) & Verification Helpers
 // ============================================================================
 export async function renderUpiUriToPng(upiUri: string): Promise<Uint8Array> {
-  const buf = await QRCode.toBuffer(upiUri, {
+  const buf = await qrToBuffer(upiUri, {
     type: "png",
     width: 640,
     margin: 4,
@@ -616,7 +695,10 @@ function normalizeUpiUri(raw: string): string | null {
   return null;
 }
 
-function padPngWithWhiteBorder(rawPng: Uint8Array, padPx = 44): { png: PNG; bytes: Uint8Array } | null {
+function padPngWithWhiteBorder(
+  rawPng: Uint8Array,
+  padPx = 44,
+): { png: PngImage; bytes: Uint8Array } | null {
   try {
     const src = PNG.sync.read(Buffer.from(rawPng));
     const dst = new PNG({ width: src.width + padPx * 2, height: src.height + padPx * 2 });
@@ -644,12 +726,14 @@ function padPngWithWhiteBorder(rawPng: Uint8Array, padPx = 44): { png: PNG; byte
   }
 }
 
-function decodeUpiQrFromPng(rawPng: Uint8Array): { upiUri: string | null; paddedBytes: Uint8Array | null } {
+function decodeUpiQrFromPng(
+  rawPng: Uint8Array,
+): { upiUri: string | null; paddedBytes: Uint8Array | null } {
   const padded = padPngWithWhiteBorder(rawPng, 44);
   if (!padded) return { upiUri: null, paddedBytes: null };
 
   try {
-    const decoded = jsQR(
+    const decoded = decodeJsQr(
       new Uint8ClampedArray(padded.png.data),
       padded.png.width,
       padded.png.height,
@@ -725,9 +809,8 @@ async function getPlaywrightBrowser(): Promise<Browser> {
     return browserInstance;
   }
   if (!browserLaunchPromise) {
-    browserLaunchPromise = (async () => {
-      const { chromium } = await import("playwright");
-      const b = await chromium.launch({
+    browserLaunchPromise = chromium
+      .launch({
         headless: true,
         args: [
           "--no-sandbox",
@@ -738,15 +821,17 @@ async function getPlaywrightBrowser(): Promise<Browser> {
           "--no-first-run",
           "--no-zygote",
         ],
+      })
+      .then((b) => {
+        b.on("disconnected", () => {
+          if (browserInstance === b) browserInstance = null;
+        });
+        browserInstance = b;
+        return b;
+      })
+      .finally(() => {
+        browserLaunchPromise = null;
       });
-      b.on("disconnected", () => {
-        if (browserInstance === b) browserInstance = null;
-      });
-      browserInstance = b;
-      return b;
-    })().finally(() => {
-      browserLaunchPromise = null;
-    });
   }
   return browserLaunchPromise;
 }
@@ -1052,51 +1137,64 @@ async function capturePayuUpiQrViaPlaywright(
     });
     page = await context.newPage();
 
-    let sniffedUpiUri: string | null = null;
-    let sniffedQrPng: Uint8Array | null = null;
+    // Mutable box avoids TS strict control-flow narrowing to `never` across async event callbacks!
+    const sniffed: { upiUri: string | null; qrPng: Uint8Array | null } = {
+      upiUri: null,
+      qrPng: null,
+    };
 
-    page.on("response", async (response) => {
-      if (sniffedUpiUri) return;
-      try {
-        const ct = (response.headers()["content-type"] || "").toLowerCase();
-        if (ct.includes("image/png")) {
-          const body = await response.body();
-          if (body.length >= 400 && body.length <= 200_000) {
-            const raw = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-            const dec = decodeUpiQrFromPng(raw);
-            if (dec.upiUri) {
-              sniffedUpiUri = dec.upiUri;
-              console.log("[payu-qr] Decoded upi://pay URI from network PNG!");
-            } else if (!sniffedQrPng && dec.paddedBytes && isRealBlackWhiteQrPng(dec.paddedBytes)) {
-              sniffedQrPng = dec.paddedBytes;
+    page.on("response", (response: PwResponse) => {
+      void (async () => {
+        if (sniffed.upiUri) return;
+        try {
+          const ct = (response.headers()["content-type"] || "").toLowerCase();
+          if (ct.includes("image/png")) {
+            const body = await response.body();
+            if (body.length >= 400 && body.length <= 200_000) {
+              const raw = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+              const dec = decodeUpiQrFromPng(raw);
+              if (dec.upiUri) {
+                sniffed.upiUri = dec.upiUri;
+                console.log("[payu-qr] Decoded upi://pay URI from network PNG!");
+              } else if (
+                !sniffed.qrPng &&
+                dec.paddedBytes &&
+                isRealBlackWhiteQrPng(dec.paddedBytes)
+              ) {
+                sniffed.qrPng = dec.paddedBytes;
+              }
             }
-          }
-          return;
-        }
-
-        if (ct.includes("json") || ct.includes("text") || ct.includes("javascript")) {
-          const txt = await response.text();
-          const upi = normalizeUpiUri(txt);
-          if (upi) {
-            sniffedUpiUri = upi;
-            console.log("[payu-qr] Sniffed upi://pay URI from network response!");
             return;
           }
-          const b64Img = txt.match(/data:image\/png;base64,([A-Za-z0-9+/=]{120,})/i);
-          if (b64Img?.[1]) {
-            const raw = new Uint8Array(Buffer.from(b64Img[1], "base64"));
-            const dec = decodeUpiQrFromPng(raw);
-            if (dec.upiUri) {
-              sniffedUpiUri = dec.upiUri;
-              console.log("[payu-qr] Decoded upi://pay URI from JSON base64 PNG!");
-            } else if (!sniffedQrPng && dec.paddedBytes && isRealBlackWhiteQrPng(dec.paddedBytes)) {
-              sniffedQrPng = dec.paddedBytes;
+
+          if (ct.includes("json") || ct.includes("text") || ct.includes("javascript")) {
+            const txt = await response.text();
+            const upi = normalizeUpiUri(txt);
+            if (upi) {
+              sniffed.upiUri = upi;
+              console.log("[payu-qr] Sniffed upi://pay URI from network response!");
+              return;
+            }
+            const b64Img = txt.match(/data:image\/png;base64,([A-Za-z0-9+/=]{120,})/i);
+            if (b64Img?.[1]) {
+              const raw = new Uint8Array(Buffer.from(b64Img[1], "base64"));
+              const dec = decodeUpiQrFromPng(raw);
+              if (dec.upiUri) {
+                sniffed.upiUri = dec.upiUri;
+                console.log("[payu-qr] Decoded upi://pay URI from JSON base64 PNG!");
+              } else if (
+                !sniffed.qrPng &&
+                dec.paddedBytes &&
+                isRealBlackWhiteQrPng(dec.paddedBytes)
+              ) {
+                sniffed.qrPng = dec.paddedBytes;
+              }
             }
           }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
-      }
+      })();
     });
 
     await page.goto(paymentLink, {
@@ -1110,12 +1208,12 @@ async function capturePayuUpiQrViaPlaywright(
     let detectedRemainingSec: number | null = null;
 
     while (Date.now() < deadline) {
-      if (sniffedUpiUri) {
+      if (sniffed.upiUri) {
         const frames = page.frames();
         detectedRemainingSec = detectedRemainingSec ?? (await readCountdownFromFrames(frames));
         return {
-          upiUri: sniffedUpiUri,
-          qrPng: await renderUpiUriToPng(sniffedUpiUri),
+          upiUri: sniffed.upiUri,
+          qrPng: await renderUpiUriToPng(sniffed.upiUri),
           qrRemainingSec: detectedRemainingSec,
           method: "playwright_upi",
         };
@@ -1127,10 +1225,10 @@ async function capturePayuUpiQrViaPlaywright(
         detectedRemainingSec = detectedRemainingSec ?? (await readCountdownFromFrames(frames));
         await page.waitForTimeout(450);
 
-        if (sniffedUpiUri) {
+        if (sniffed.upiUri) {
           return {
-            upiUri: sniffedUpiUri,
-            qrPng: await renderUpiUriToPng(sniffedUpiUri),
+            upiUri: sniffed.upiUri,
+            qrPng: await renderUpiUriToPng(sniffed.upiUri),
             qrRemainingSec: detectedRemainingSec,
             method: "playwright_upi",
           };
@@ -1155,10 +1253,10 @@ async function capturePayuUpiQrViaPlaywright(
             method: "playwright_qr_shot",
           };
         }
-        if (sniffedQrPng) {
+        if (sniffed.qrPng) {
           return {
             upiUri: null,
-            qrPng: sniffedQrPng,
+            qrPng: sniffed.qrPng,
             qrRemainingSec: detectedRemainingSec,
             method: "playwright_qr_shot",
           };
@@ -1185,10 +1283,10 @@ async function capturePayuUpiQrViaPlaywright(
       await page.waitForTimeout(450);
     }
 
-    if (sniffedUpiUri) {
+    if (sniffed.upiUri) {
       return {
-        upiUri: sniffedUpiUri,
-        qrPng: await renderUpiUriToPng(sniffedUpiUri),
+        upiUri: sniffed.upiUri,
+        qrPng: await renderUpiUriToPng(sniffed.upiUri),
         qrRemainingSec: detectedRemainingSec,
         method: "playwright_upi",
       };

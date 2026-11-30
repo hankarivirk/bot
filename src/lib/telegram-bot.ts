@@ -144,7 +144,7 @@ export function getBotConfig(): BotConfig {
     payuEnv: parsePayuEnv(process.env["PAYU_ENV"]),
     payuOauthScope: (
       process.env["PAYU_OAUTH_SCOPE"] ??
-      "create_payment_links read_payment_links update_payment_links"
+      "create_payment_links read_payment_links"
     ).trim(),
     websiteUrl: (process.env["WEBSITE_URL"] ?? "https://zimbolaclux.shop").trim().replace(/\/+$/, ""),
     customerEmailDomain: (process.env["CUSTOMER_EMAIL_DOMAIN"] ?? "gmail.com").trim() || "gmail.com",
