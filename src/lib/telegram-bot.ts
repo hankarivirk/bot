@@ -785,29 +785,18 @@ async function sendTutorialVideo(
 }
 
 function afterKeyAndroidCaption(hasIosVideo: boolean): string {
-  const iosNote = hasIosVideo
-    ? ""
-    : "\n\n🍏 <i>iOS setup guide video will be added soon.</i>";
+  const iosNote = hasIosVideo ? "" : "\n<i>(iOS guide coming soon)</i>";
   return (
-    `📱 <b>FOR ANDROID — HOW TO USE YOUR KEY</b>\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `<blockquote>` +
+    `📱 <b>Android Setup Guide</b>\n\n` +
     `1. Open <b>zimbolaclux.shop</b> in Chrome\n` +
-    `2. Tap Chrome menu (⋮) → <b>Install / Add to Home Screen</b>\n` +
-    `3. Open the installed app, paste your key &amp; tap <b>Unlock</b>` +
-    `</blockquote>` +
+    `2. Tap ⋮ → <b>Add to Home Screen</b>\n` +
+    `3. Open app, paste your key &amp; tap <b>Unlock</b>` +
     iosNote
   );
 }
 
 function afterKeyIosCaption(): string {
-  return (
-    `🍏 <b>FOR iOS (iPHONE) — HOW TO USE YOUR KEY</b>\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `<blockquote>` +
-    `Follow this quick step-by-step video to install on iPhone &amp; activate your access key.` +
-    `</blockquote>`
-  );
+  return `🍏 <b>iOS Setup Guide</b>\nWatch this quick video to install &amp; unlock your key on iPhone.`;
 }
 
 async function sendAfterKeySetupVideos(
@@ -1243,55 +1232,33 @@ function mainMenuKb(userId: number | string, cfg: BotConfig, supportUrl: string)
 }
 
 function welcomeText(firstName: string | null | undefined, cfg: BotConfig): string {
-  const validity = cfg.keyDays === 0 ? "Lifetime Access" : `${cfg.keyDays}-Day Validity`;
+  const validity = cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} Days`;
   return (
-    `💎 <b>${esc(cfg.shopName).toUpperCase()}</b>\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `👋 Welcome, <b>${esc(firstName || "Member")}</b>!\n` +
-    `Automated 24/7 store for instant, verified access keys.\n\n` +
+    `💎 <b>${esc(cfg.shopName)}</b>\n\n` +
+    `👋 Hi <b>${esc(firstName || "there")}</b>! Instant access keys via UPI.\n\n` +
     `<blockquote>` +
-    `⚡ <b>Single Key:</b> ${fmtInr(cfg.singlePrice)} / device\n` +
-    `💎 <b>Bulk Keys:</b> ${fmtInr(cfg.bulkPrice)} / key <i>(Min ${cfg.bulkMin} · Save ${savePct(cfg)}%)</i>\n` +
-    `🛡️ <b>Validity:</b> ${validity}\n` +
-    `🚀 <b>Delivery:</b> Instant after UPI payment` +
+    `⚡ <b>Single Key:</b> ${fmtInr(cfg.singlePrice)} (1 device · ${validity})\n` +
+    `💎 <b>Bulk Keys:</b> ${fmtInr(cfg.bulkPrice)}/key <i>(Min ${cfg.bulkMin} · Save ${savePct(cfg)}%)</i>` +
     `</blockquote>\n\n` +
-    `<blockquote expandable>` +
-    `📖 <b>HOW IT WORKS (TAP TO EXPAND)</b>\n` +
-    `1. Tap <b>🛒 Buy Keys</b> and pick <b>Single Key</b> or <b>Bulk Keys</b>.\n` +
-    `2. Scan the UPI QR with PhonePe, GPay, Paytm, or any UPI app.\n` +
-    `3. Pay the exact amount and tap <b>Check Payment Status</b>.\n` +
-    `4. Your unique access key is generated and delivered immediately.` +
-    `</blockquote>\n\n` +
-    `👇 Tap <b>Buy Keys</b> below to get started:`
+    `Tap <b>🛒 Buy Keys</b> below to order.`
   );
 }
 
 function buyChoiceUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
   const validity = cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} Days`;
   const text =
-    `🛒 <b>BUY ACCESS KEYS</b>\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `Choose the package that fits your needs:\n\n` +
+    `🛒 <b>Buy Access Keys</b>\n\n` +
     `<blockquote>` +
     `⚡ <b>Single Key — ${fmtInr(cfg.singlePrice)}</b>\n` +
-    `• Ideal for personal use on 1 device\n` +
-    `• Instant key delivery · ${validity}\n\n` +
-    `💎 <b>Bulk Keys — ${fmtInr(cfg.bulkPrice)} / key</b> <i>(Save ${savePct(cfg)}%)</i>\n` +
-    `• Minimum ${cfg.bulkMin} keys · Best for resellers &amp; teams\n` +
-    `• Delivered as copyable list + <code>.txt</code> file` +
-    `</blockquote>\n\n` +
-    `<blockquote expandable>` +
-    `🛡️ <b>GUARANTEE &amp; DELIVERY DETAILS</b>\n` +
-    `• Every key is freshly generated right after payment.\n` +
-    `• Each key binds securely to the first device that signs in.\n` +
-    `• All past orders remain saved under <b>🔑 My Orders</b>.` +
+    `1 device · ${validity} · Instant delivery\n\n` +
+    `💎 <b>Bulk Keys — ${fmtInr(cfg.bulkPrice)}/key</b> <i>(${savePct(cfg)}% off)</i>\n` +
+    `Min ${cfg.bulkMin} keys · Delivered as list + <code>.txt</code> file` +
     `</blockquote>`;
 
-  // Exactly 3 options: Single Key (Blue), Bulk Keys (Blue), Cancel / Back (Red)
   const kb: InlineKeyboard = {
     inline_keyboard: [
       [btnBlue(`⚡ Single Key — ${fmtInr(cfg.singlePrice)}`, "buy:1")],
-      [btnBlue(`💎 Bulk Keys — ${fmtInr(cfg.bulkPrice)}/key (Save ${savePct(cfg)}%)`, "menu:bulk")],
+      [btnBlue(`💎 Bulk Keys — ${fmtInr(cfg.bulkPrice)}/key`, "menu:bulk")],
       [btnRed("❌ Back", "menu:home")],
     ],
   };
@@ -1300,18 +1267,12 @@ function buyChoiceUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
 
 function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
   const text =
-    `💎 <b>BULK RESELLER PACKAGES</b>\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `🔥 <b>Bulk Rate:</b> <s>${fmtInr(cfg.singlePrice)}</s> → <b>${fmtInr(cfg.bulkPrice)} / key</b>\n` +
-    `💰 <b>Instant Savings:</b> <b>${savePct(cfg)}% OFF</b> every key\n` +
-    `📦 <b>Minimum Order:</b> ${cfg.bulkMin} keys\n\n` +
-    `<blockquote expandable>` +
-    `📄 <b>WHAT YOU RECEIVE</b>\n` +
-    `• Freshly generated unique keys (never reused).\n` +
-    `• Clean numbered list right inside Telegram.\n` +
-    `• Ready-to-share <code>Bulk_Keys.txt</code> file attached automatically.` +
+    `💎 <b>Bulk Keys</b>\n\n` +
+    `<blockquote>` +
+    `🏷️ <b>Rate:</b> <s>${fmtInr(cfg.singlePrice)}</s> <b>${fmtInr(cfg.bulkPrice)}/key</b> (${savePct(cfg)}% off)\n` +
+    `📦 <b>Minimum:</b> ${cfg.bulkMin} keys · Delivered with <code>.txt</code> file` +
     `</blockquote>\n\n` +
-    `👇 Select a pack or enter a custom quantity:`;
+    `Choose a pack or enter a custom quantity:`;
 
   const rows: InlineButton[][] = [];
   let row: InlineButton[] = [];
@@ -1331,31 +1292,14 @@ function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
 }
 
 function guideArticleUi(cfg: BotConfig, supportUrl: string): { text: string; kb: InlineKeyboard } {
-  const validity = cfg.keyDays === 0 ? "Lifetime Access" : `${cfg.keyDays} Days`;
+  const validity = cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} Days`;
   const text =
-    `📖 <b>QUICK GUIDE &amp; FAQ</b>\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `<b>1. How to Purchase</b>\n` +
+    `📖 <b>Quick Guide</b>\n\n` +
     `<blockquote>` +
-    `Tap <b>🛒 Buy Keys</b> → pick <b>Single Key</b> or <b>Bulk Keys</b> → scan the UPI QR with any UPI app and pay the exact amount → tap <b>Check Payment Status</b>.` +
-    `</blockquote>\n\n` +
-    `<blockquote expandable>` +
-    `<b>2. How to Activate Your Key</b>\n` +
-    `• Tap the blue <b>📋 Copy Access Key</b> button on your delivery card.\n` +
-    `• Paste the key on the sign-in screen and tap Unlock.\n` +
-    `• Your key automatically stays remembered on that device (${validity}).` +
-    `</blockquote>\n\n` +
-    `<blockquote expandable>` +
-    `<b>3. Device Binding &amp; Security</b>\n` +
-    `• 1 key works on 1 device only.\n` +
-    `• If you log out yourself, you can sign back in on the same device.\n` +
-    `• Sharing a key with another device will automatically block access.` +
-    `</blockquote>\n\n` +
-    `<blockquote expandable>` +
-    `<b>4. Payment Troubleshooting</b>\n` +
-    `• Always pay the <b>exact amount</b> shown on the QR card.\n` +
-    `• Wait 10–15 seconds after payment before tapping <b>Check Payment Status</b>.\n` +
-    `• If money was deducted after expiry, send your <code>Order ID</code> to Support.` +
+    `<b>1. Buy:</b> Tap <b>Buy Keys</b> → scan UPI QR → pay before timer ends.\n` +
+    `<b>2. Unlock:</b> Copy your key, paste on <b>zimbolaclux.shop</b> &amp; tap Unlock (${validity}).\n` +
+    `<b>3. Device Lock:</b> 1 key = 1 device only. Do not share.\n` +
+    `<b>4. Help:</b> Paid &amp; didn't receive key? Wait 10s, tap <b>Check Status</b>, or message Support with your Order ID.` +
     `</blockquote>`;
 
   const rows: InlineButton[][] = [
@@ -1443,67 +1387,46 @@ function buildCheckoutCaption(
   remainingSec: number,
 ): string {
   const isBulk = qty > 1;
-  let titleLine: string;
-  let priceBlock: string;
-  if (isBulk) {
-    const savings = Math.round((cfg.singlePrice - cfg.bulkPrice) * qty * 100) / 100;
-    titleLine = `💎 <b>BULK ORDER CHECKOUT (${qty} KEYS)</b>`;
-    priceBlock =
-      `📦 <b>Package:</b> ${qty} × ${esc(cfg.productName)}\n` +
-      `🏷️ <b>Rate:</b> ${fmtInr(unitPrice)} / key <i>(Save ${fmtInr(savings)})</i>\n` +
-      `💳 <b>Total Payable:</b> <b>${fmtInr(amount)}</b>`;
-  } else {
-    titleLine = `⚡ <b>INSTANT KEY CHECKOUT</b>`;
-    priceBlock =
-      `📦 <b>Product:</b> 1 × ${esc(cfg.productName)}\n` +
-      `💳 <b>Amount Payable:</b> <b>${fmtInr(amount)}</b>`;
-  }
+  const header = isBulk ? `💎 <b>Bulk Checkout (${qty} Keys)</b>` : `⚡ <b>UPI Checkout</b>`;
+  const amountLine = isBulk
+    ? `💳 <b>Total:</b> <b>${fmtInr(amount)}</b> <i>(${qty} × ${fmtInr(unitPrice)})</i>`
+    : `💳 <b>Amount:</b> <b>${fmtInr(amount)}</b>`;
 
   const mins = Math.max(1, Math.ceil(remainingSec / 60));
   const expClock = formatIstTimeShort(expiresAt);
-  let timerLine = `⏳ <b>Valid For:</b> ${mins} min (until ${expClock})`;
+  let timerLine = `⏳ <b>Expires in:</b> ${mins} min (${expClock})`;
   if (remainingSec <= 65) {
-    timerLine = `🚨 <b>ONLY 1 MINUTE LEFT!</b> Pay now before ${expClock} or this QR expires!`;
+    timerLine = `🚨 <b>1 min left!</b> Pay before ${expClock}`;
   } else if (cfg.orderTimeoutMin <= 5 && remainingSec <= 125) {
-    timerLine = `⚠️ <b>2 MINUTES LEFT!</b> Complete payment before ${expClock}`;
+    timerLine = `⚠️ <b>2 min left!</b> Pay before ${expClock}`;
   } else if (cfg.orderTimeoutMin > 5 && remainingSec <= 305) {
-    timerLine = `⚠️ <b>5 MINUTES LEFT!</b> Complete payment before ${expClock}`;
+    timerLine = `⚠️ <b>5 min left!</b> Pay before ${expClock}`;
   }
 
   return (
-    `${titleLine}\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-    `${priceBlock}\n` +
+    `${header}\n\n` +
+    `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
+    `${amountLine}\n` +
     `${timerLine}\n\n` +
-    `<blockquote expandable>` +
-    `📲 <b>PAYMENT INSTRUCTIONS (TAP TO EXPAND)</b>\n` +
-    `1. Scan this official UPI QR with PhonePe, GPay, Paytm, or any UPI app.\n` +
-    `2. Amount <b>${fmtInr(amount)}</b> auto-fills automatically.\n` +
-    `3. Key delivers automatically in seconds — or tap <b>🔄 Check Payment Status</b> below.\n` +
-    `4. ⚠️ Do NOT pay after the timer expires!` +
-    `</blockquote>`
+    `📲 Scan with any UPI app · Key delivers automatically.`
   );
 }
 
 function buildActiveOrderKb(orderId: string): InlineKeyboard {
   return {
     inline_keyboard: [
-      [btnBlue("🔄 Check Payment Status", `chk:${orderId}`)],
-      [btnRed("❌ Cancel Order", `cancel:${orderId}`)],
+      [btnBlue("🔄 Check Payment", `chk:${orderId}`)],
+      [btnRed("❌ Cancel", `cancel:${orderId}`)],
     ],
   };
 }
 
 function buildExpiredCaption(order: BotOrderRow, reasonText: string): string {
   return (
-    `❌ <b>QR CODE EXPIRED — DO NOT PAY</b>\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `🧾 <b>Order ID:</b> <code>${order.order_id}</code>\n` +
-    `💳 <b>Amount:</b> ${fmtInr(Number(order.amount))}\n` +
-    `📌 <b>Status:</b> ${esc(reasonText)}\n\n` +
-    `⚠️ <b>Do NOT scan or send money to this expired QR.</b>\n` +
-    `Tap <b>🔄 Generate Fresh QR</b> below to start a new payment.`
+    `❌ <b>QR Expired — Do Not Pay</b>\n\n` +
+    `🧾 <code>${order.order_id}</code> · ${fmtInr(Number(order.amount))}\n` +
+    `<i>${esc(reasonText)}</i>\n\n` +
+    `Tap below to generate a fresh QR.`
   );
 }
 
@@ -1603,7 +1526,7 @@ async function sendPaymentQr(
   const loadingMsg = await sendText(
     cfg.botToken,
     user.id,
-    `⏳ <b>Generating official UPI QR for ${fmtInr(amount)}...</b>\n<i>Please wait 4–8 seconds while PayU prepares your live QR.</i>`,
+    `⏳ Generating UPI QR for <b>${fmtInr(amount)}</b>...`,
   );
 
   const payuRes = await createPayuOrderAndQr(payuCfg, {
@@ -1666,7 +1589,7 @@ async function sendPaymentQr(
     };
 
     const fallbackNote =
-      `\n\n⚠️ Direct QR image took too long to load. Tap <b>Open UPI QR</b> above → select <b>UPI</b> to scan &amp; pay, then return here for automatic key delivery.`;
+      `\n\nTap <b>Open UPI QR</b> above → select <b>UPI</b> to pay. Key delivers automatically.`;
 
     sent = await sendText(cfg.botToken, user.id, `${caption}${fallbackNote}`, fallbackKb);
   }
@@ -1731,12 +1654,9 @@ async function deliverOrder(
     cfg.botToken,
     order,
     "paid",
-    `✅ <b>PAYMENT CONFIRMED</b>\n` +
-      `━━━━━━━━━━━━━━━━━━━━\n\n` +
-      `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-      `💰 <b>Paid:</b> <b>${fmtInr(Number(order.amount) || 0)}</b>\n` +
-      `🔖 <b>Ref:</b> <code>${esc(txnId || "Verified")}</code>\n\n` +
-      `🔑 <i>Your access key(s) have been delivered below. Do not pay again.</i>`,
+    `✅ <b>Payment Confirmed</b>\n` +
+      `🧾 <code>${orderId}</code> · <b>${fmtInr(Number(order.amount) || 0)}</b>\n` +
+      `🔑 Key delivered below.`,
   );
 
   const qty = Number(order.quantity) || 1;
@@ -1811,19 +1731,11 @@ async function deliverOrder(
     await sendText(
       cfg.botToken,
       userId,
-      `🎉 <b>PAYMENT CONFIRMED!</b>\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n\n` +
-        `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-        `💰 <b>Paid:</b> ${fmtInr(amount)}\n` +
-        `📦 <b>Product:</b> ${esc(cfg.productName)}\n\n` +
+      `🎉 <b>Payment Successful!</b>\n\n` +
+        `🧾 <code>${orderId}</code> · <b>${fmtInr(amount)}</b>\n\n` +
         `🔑 <b>Your Access Key:</b>\n` +
-        `<blockquote><code>${esc(singleKey)}</code></blockquote>\n\n` +
-        `<blockquote expandable>` +
-        `🛡️ <b>ACTIVATION NOTES</b>\n` +
-        `• Tap <b>📋 Copy Access Key</b> below to copy in one tap.\n` +
-        `• Valid for 1 device only — keep your key private.\n` +
-        `• Access your past keys anytime under <b>🔑 My Orders</b>.` +
-        `</blockquote>`,
+        `<blockquote><code>${esc(singleKey)}</code></blockquote>\n` +
+        `<i>1 device only · Tap below to copy</i>`,
       singleKb,
     );
   } else {
@@ -1832,7 +1744,7 @@ async function deliverOrder(
       const numbered = keys.map((k, idx) => `${idx + 1}. <code>${esc(k)}</code>`).join("\n");
       preview =
         `\n\n<blockquote expandable>` +
-        `🔑 <b>YOUR ${qty} BULK KEYS (TAP TO EXPAND)</b>\n` +
+        `🔑 <b>Your ${qty} Keys (Tap to expand)</b>\n` +
         `${numbered}` +
         `</blockquote>`;
     }
@@ -1847,13 +1759,10 @@ async function deliverOrder(
     await sendText(
       cfg.botToken,
       userId,
-      `🎉 <b>BULK ORDER DELIVERED!</b>\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n\n` +
-        `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-        `📦 <b>Quantity:</b> <b>${qty} Keys</b>\n` +
-        `💰 <b>Paid:</b> ${fmtInr(amount)}` +
+      `🎉 <b>Bulk Order Delivered!</b>\n\n` +
+        `🧾 <code>${orderId}</code> · <b>${qty} Keys</b> · <b>${fmtInr(amount)}</b>` +
         `${preview}\n\n` +
-        `📄 <i>All ${qty} keys are attached below as a clean text file.</i>`,
+        `📄 Keys file attached below.`,
       bulkKb,
     );
 
@@ -2012,12 +1921,8 @@ async function sendExpiryCountdownWarning(
 
   const alertText =
     stage === "1m"
-      ? `🚨 <b>ONLY 1 MINUTE LEFT!</b>\n` +
-        `Order <code>${order.order_id}</code> (${fmtInr(Number(order.amount))}) will expire in <b>60 seconds</b>.\n` +
-        `⚠️ Complete payment now — do <b>NOT</b> pay after expiry!`
-      : `⏳ <b>${displayMins} Minutes Left!</b>\n` +
-        `Order <code>${order.order_id}</code> (${fmtInr(Number(order.amount))}) will expire in ${displayMins} minutes.\n` +
-        `Please scan &amp; pay before time runs out.`;
+      ? `🚨 <b>1 min left!</b> Order <code>${order.order_id}</code> (${fmtInr(Number(order.amount))}) expires in 60s — do not pay after expiry.`
+      : `⏳ <b>${displayMins} min left</b> — Order <code>${order.order_id}</code> (${fmtInr(Number(order.amount))}). Complete payment soon.`;
 
   let warnMsgId: number | null = order.warn_msg_id ? Number(order.warn_msg_id) : null;
   const chatId = order.qr_chat_id || order.user_id;
@@ -3050,7 +2955,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           cfg.botToken,
           chatId,
           "how_to_buy",
-          `🎬 <b>HOW TO BUY ACCESS KEYS</b>\n━━━━━━━━━━━━━━━━━━━━\n\n<i>Watch this quick guide to buy &amp; unlock your key in seconds.</i>`,
+          `🎬 <b>How to Buy &amp; Unlock</b>\nWatch this quick guide to get started.`,
           { inline_keyboard: [[btnBlue("🛒 Buy Keys Now", "menu:buy")]] },
         );
         if (!sent) {
@@ -3071,10 +2976,8 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           cfg.botToken,
           chatId,
           msgId,
-          `✏️ <b>ENTER CUSTOM QUANTITY</b>\n` +
-            `━━━━━━━━━━━━━━━━━━━━\n\n` +
-            `<blockquote>Send the number of keys you want to buy (between <b>${cfg.bulkMin}</b> and <b>${cfg.bulkMax}</b>).\n` +
-            `Rate: <b>${fmtInr(cfg.bulkPrice)} per key</b></blockquote>`,
+          `✏️ <b>Custom Quantity</b>\n\n` +
+            `Send number of keys (<b>${cfg.bulkMin}–${cfg.bulkMax}</b>) · Rate: <b>${fmtInr(cfg.bulkPrice)}/key</b>`,
           { inline_keyboard: [[btnRed("❌ Cancel", "menu:bulk")]] },
         );
         return;
@@ -3093,9 +2996,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
             cfg.botToken,
             chatId,
             msgId,
-            `🔑 <b>MY ORDERS</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
-              `<blockquote>You haven't purchased any access keys yet.\n` +
-              `Tap <b>Buy Keys</b> below to get your first key instantly!</blockquote>`,
+            `🔑 <b>My Orders</b>\n\nNo orders yet. Tap <b>Buy Keys</b> to get started.`,
             {
               inline_keyboard: [
                 [btnBlue("🛒 Buy Keys", "menu:buy")],
@@ -3140,7 +3041,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           cfg.botToken,
           chatId,
           msgId,
-          `🔑 <b>MY RECENT ORDERS (${rows.length})</b>\n━━━━━━━━━━━━━━━━━━━━\n\n${body}`,
+          `🔑 <b>My Orders (${rows.length})</b>\n\n${body}`,
           { inline_keyboard: kbRows },
         );
         return;
