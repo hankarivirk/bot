@@ -12,14 +12,14 @@ import {
 } from "./security.js";
 import { normalizeBotUrl } from "./botUrl.js";
 import {
-  createPayuOrderAndQr,
-  expirePayuPaymentLink,
-  fetchPayuOrderStatus,
+  DEFAULT_PAYTM_CHECK_API,
+  createPaytmOrderQr,
+  fetchPaytmOrderStatus,
   formatIstTimeShort,
-  verifyPayuConnection,
-  type PayuConfig,
-  type PayuEnv,
-} from "./payu.js";
+  verifyPaytmConnection,
+  warmPaytmCheckApi,
+  type PaytmConfig,
+} from "./paytm.js";
 
 // ============================================================================
 // Configuration (read dynamically from process.env)
@@ -31,15 +31,13 @@ let cachedBotUsername = "";
 export type BotConfig = {
   botToken: string;
   adminIds: Set<string>;
-  payuClientId: string;
-  payuClientSecret: string;
-  payuMid: string;
-  payuEnv: PayuEnv;
-  payuOauthScope: string;
+  paytmMid: string;
+  paytmUpi: string;
+  paytmPayeeName: string;
+  paytmTxnNote: string;
+  paytmPrefillAmount: boolean;
+  paytmCheckApi: string;
   websiteUrl: string;
-  customerEmailDomain: string;
-  enableQrExtractor: boolean;
-  qrExtractTimeoutMs: number;
   pollIntervalSec: number;
   orderCooldownSec: number;
   maxUnpaidPerDay: number;
@@ -75,11 +73,6 @@ function resolvePublicBaseUrl(): string {
   return "";
 }
 
-function parsePayuEnv(raw: string | undefined): PayuEnv {
-  const v = (raw ?? "production").trim().toLowerCase();
-  return v === "sandbox" || v === "test" || v === "uat" ? "sandbox" : "production";
-}
-
 function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
   const v = (raw ?? "").trim().toLowerCase();
   if (!v) return fallback;
@@ -107,58 +100,54 @@ export function getBotConfig(): BotConfig {
     Math.min(
       60,
       Math.floor(
-        Number(process.env["QR_EXPIRY_MINUTES"] ?? process.env["ORDER_TIMEOUT_MIN"] ?? "5") || 5,
+        Number(process.env["ORDER_TIMEOUT_MIN"] ?? process.env["QR_EXPIRY_MINUTES"] ?? "5") || 5,
       ),
     ),
   );
-  // Polite 8s default polling so payments auto-deliver in ~5-8s even without any PayU webhook!
   const pollIntervalSec = Math.max(
-    5,
+    4,
     Math.min(
       60,
       Math.floor(
-        Number(process.env["POLL_INTERVAL_SEC"] ?? process.env["POLL_SECONDS"] ?? "8") || 8,
+        Number(process.env["POLL_INTERVAL_SEC"] ?? process.env["POLL_SECONDS"] ?? "5") || 5,
       ),
     ),
   );
   const orderCooldownSec = Math.max(
-    5,
-    Math.min(600, Math.floor(Number(process.env["ORDER_COOLDOWN_SEC"] ?? "30") || 30)),
+    0,
+    Math.min(600, Math.floor(Number(process.env["ORDER_COOLDOWN_SEC"] ?? "15") || 15)),
   );
   const maxUnpaidPerDay = Math.max(
-    2,
-    Math.min(50, Math.floor(Number(process.env["MAX_UNPAID_PER_DAY"] ?? "8") || 8)),
-  );
-  const qrExtractTimeoutMs = Math.max(
-    10_000,
-    Math.min(45_000, Math.floor(Number(process.env["QR_EXTRACT_TIMEOUT_MS"] ?? "30000") || 30000)),
+    3,
+    Math.min(100, Math.floor(Number(process.env["MAX_UNPAID_PER_DAY"] ?? "15") || 15)),
   );
   const localPort = Number(process.env["PORT"] ?? "3000") || 3000;
+  const shopName = (process.env["SHOP_NAME"] ?? "ZimbolaClux Store").trim() || "ZimbolaClux Store";
 
   return {
     botToken: (process.env["BOT_TOKEN"] ?? "").trim(),
     adminIds,
-    payuClientId: (process.env["PAYU_CLIENT_ID"] ?? "").trim(),
-    payuClientSecret: (process.env["PAYU_CLIENT_SECRET"] ?? "").trim(),
-    payuMid: (process.env["PAYU_MID"] ?? "").trim(),
-    payuEnv: parsePayuEnv(process.env["PAYU_ENV"]),
-    payuOauthScope: (
-      process.env["PAYU_OAUTH_SCOPE"] ??
-      "create_payment_links read_payment_links"
-    ).trim(),
+    paytmMid: (process.env["PAYTM_MID"] ?? "").trim(),
+    paytmUpi: (process.env["PAYTM_UPI"] ?? "").trim(),
+    paytmPayeeName: (process.env["PAYTM_PAYEE_NAME"] ?? "Paytm").trim() || "Paytm",
+    paytmTxnNote:
+      (process.env["PAYTM_TXN_NOTE"] ?? "Verified Paytm Account").trim() ||
+      "Verified Paytm Account",
+    paytmPrefillAmount: parseBoolEnv(process.env["PAYTM_PREFILL_AMOUNT"], false),
+    paytmCheckApi: (
+      process.env["PAYTM_CHECK_API"] ??
+      process.env["PAYTM_STATUS_URL"] ??
+      DEFAULT_PAYTM_CHECK_API
+    ).trim() || DEFAULT_PAYTM_CHECK_API,
     websiteUrl: (process.env["WEBSITE_URL"] ?? "https://zimbolaclux.shop").trim().replace(/\/+$/, ""),
-    customerEmailDomain: (process.env["CUSTOMER_EMAIL_DOMAIN"] ?? "gmail.com").trim() || "gmail.com",
-    enableQrExtractor: parseBoolEnv(process.env["ENABLE_QR_EXTRACTOR"], true),
-    qrExtractTimeoutMs,
     pollIntervalSec,
     orderCooldownSec,
     maxUnpaidPerDay,
     publicBaseUrl: resolvePublicBaseUrl(),
     localPort,
-    shopName: (process.env["SHOP_NAME"] ?? "ZimbolaClux Store").trim() || "ZimbolaClux Store",
+    shopName,
     productName:
-      (process.env["PRODUCT_NAME"] ?? "ZimbolaClux Digital Access Pass").trim() ||
-      "ZimbolaClux Digital Access Pass",
+      (process.env["PRODUCT_NAME"] ?? "Access Key").trim() || "Access Key",
     singlePrice: Number.isFinite(singlePrice) && singlePrice > 0 ? singlePrice : 99,
     bulkPrice: Number.isFinite(bulkPrice) && bulkPrice > 0 ? bulkPrice : 59,
     bulkMin,
@@ -173,18 +162,14 @@ export function getBotConfig(): BotConfig {
   };
 }
 
-function toPayuConfig(cfg: BotConfig): PayuConfig {
+function toPaytmConfig(cfg: BotConfig): PaytmConfig {
   return {
-    clientId: cfg.payuClientId,
-    clientSecret: cfg.payuClientSecret,
-    mid: cfg.payuMid,
-    env: cfg.payuEnv,
-    oauthScope: cfg.payuOauthScope,
-    websiteUrl: cfg.websiteUrl,
-    productName: cfg.productName,
-    customerEmailDomain: cfg.customerEmailDomain,
-    enableQrExtractor: cfg.enableQrExtractor,
-    qrExtractTimeoutMs: cfg.qrExtractTimeoutMs,
+    mid: cfg.paytmMid,
+    upiId: cfg.paytmUpi,
+    payeeName: cfg.paytmPayeeName,
+    txnNote: cfg.paytmTxnNote,
+    prefillAmount: cfg.paytmPrefillAmount,
+    checkApiUrl: cfg.paytmCheckApi,
   };
 }
 
@@ -407,20 +392,34 @@ async function getBotUsername(botToken: string): Promise<string> {
   return "";
 }
 
+// Official Telegram Bot API 🎉 Party Popper celebration message effect ID
+const CELEBRATION_EFFECT_ID = "5046509860389126442";
+
 async function sendText(
   botToken: string,
   chatId: number | string,
   text: string,
   replyMarkup?: InlineKeyboard,
+  messageEffectId?: string,
 ): Promise<TgMessage | null> {
-  const res = await tgApi<TgMessage>(botToken, "sendMessage", {
+  const payload: Record<string, unknown> = {
     chat_id: chatId,
     text,
     parse_mode: "HTML",
     link_preview_options: { is_disabled: true },
     ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-  });
-  return res.ok ? (res.result ?? null) : null;
+    ...(messageEffectId ? { message_effect_id: messageEffectId } : {}),
+  };
+  const res = await tgApi<TgMessage>(botToken, "sendMessage", payload);
+  if (res.ok) return res.result ?? null;
+
+  // Fail-safe: if Telegram rejects message_effect_id in any edge case, retry cleanly without it
+  if (messageEffectId) {
+    delete payload["message_effect_id"];
+    const retry = await tgApi<TgMessage>(botToken, "sendMessage", payload);
+    return retry.ok ? (retry.result ?? null) : null;
+  }
+  return null;
 }
 
 async function editOrSend(
@@ -851,13 +850,14 @@ async function getSupportUrl(
 }
 
 // ============================================================================
-// PayU OneAPI Gateway Helpers (see ./payu.ts)
+// Paytm Merchant Gateway Helpers (see ./paytm.ts)
 // ============================================================================
-function isPayuConfigured(cfg: BotConfig): boolean {
-  return Boolean(cfg.payuClientId && cfg.payuClientSecret && cfg.payuMid);
+function isPaytmConfigured(cfg: BotConfig): boolean {
+  return Boolean(cfg.paytmMid && cfg.paytmUpi);
 }
 
-const lastPayuOrderCheckMap = new Map<string, number>();
+const lastPaytmOrderCheckMap = new Map<string, number>();
+const underpaidNotifiedOrders = new Set<string>();
 
 // ============================================================================
 // Neon DB Helpers for Bot Users, Seller Links & Orders
@@ -911,8 +911,13 @@ function newOrderId(): string {
     pad(now.getUTCHours()) +
     pad(now.getUTCMinutes()) +
     pad(now.getUTCSeconds());
-  const rand = Math.floor(1000 + Math.random() * 9000);
-  return `OD${stamp}${rand}`;
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  const bytes = webcrypto.getRandomValues(new Uint8Array(4));
+  let suffix = "";
+  for (let i = 0; i < 4; i += 1) {
+    suffix += chars[(bytes[i] ?? 0) % chars.length];
+  }
+  return `ORD${stamp}${suffix}`;
 }
 
 function generateSellerCode(): string {
@@ -1250,9 +1255,15 @@ function buyChoiceUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
     `🛒 <b>Buy Access Keys</b>\n\n` +
     `<blockquote>` +
     `⚡ <b>Single Key — ${fmtInr(cfg.singlePrice)}</b>\n` +
-    `1 device · ${validity} · Instant delivery\n\n` +
-    `💎 <b>Bulk Keys — ${fmtInr(cfg.bulkPrice)}/key</b> <i>(${savePct(cfg)}% off)</i>\n` +
-    `Min ${cfg.bulkMin} keys · Delivered as list + <code>.txt</code> file` +
+    `• 1 device · ${validity} · Instant auto-delivery\n\n` +
+    `💎 <b>Bulk Keys — ${fmtInr(cfg.bulkPrice)}/key</b> <i>(Save ${savePct(cfg)}%)</i>\n` +
+    `• Min ${cfg.bulkMin} keys · Copyable list + <code>.txt</code> file` +
+    `</blockquote>\n\n` +
+    `<blockquote expandable>` +
+    `📌 <b>HOW PAYTM UPI PAYMENT WORKS (TAP TO EXPAND)</b>\n` +
+    `• Pick Single or Bulk to get your unique Order ID Paytm QR.\n` +
+    `• Scan QR in any UPI app and <b>manually enter the exact amount</b> shown below the QR.\n` +
+    `• Your key unlocks and delivers automatically right after payment!` +
     `</blockquote>`;
 
   const kb: InlineKeyboard = {
@@ -1267,10 +1278,15 @@ function buyChoiceUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
 
 function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
   const text =
-    `💎 <b>Bulk Keys</b>\n\n` +
+    `💎 <b>Bulk Keys Packages</b>\n\n` +
     `<blockquote>` +
     `🏷️ <b>Rate:</b> <s>${fmtInr(cfg.singlePrice)}</s> <b>${fmtInr(cfg.bulkPrice)}/key</b> (${savePct(cfg)}% off)\n` +
-    `📦 <b>Minimum:</b> ${cfg.bulkMin} keys · Delivered with <code>.txt</code> file` +
+    `📦 <b>Minimum:</b> ${cfg.bulkMin} keys · Copyable list + <code>.txt</code> file` +
+    `</blockquote>\n\n` +
+    `<blockquote expandable>` +
+    `📌 <b>BULK PAYMENT NOTE (TAP TO EXPAND)</b>\n` +
+    `• Scan the Paytm QR and <b>manually enter the exact total amount</b> shown on checkout.\n` +
+    `• All unique keys deliver immediately after verification.` +
     `</blockquote>\n\n` +
     `Choose a pack or enter a custom quantity:`;
 
@@ -1387,28 +1403,41 @@ function buildCheckoutCaption(
   remainingSec: number,
 ): string {
   const isBulk = qty > 1;
-  const header = isBulk ? `💎 <b>Bulk Checkout (${qty} Keys)</b>` : `⚡ <b>UPI Checkout</b>`;
+  const header = isBulk ? `💎 <b>Bulk Checkout (${qty} Keys)</b>` : `⚡ <b>Paytm UPI Checkout</b>`;
   const amountLine = isBulk
-    ? `💳 <b>Total:</b> <b>${fmtInr(amount)}</b> <i>(${qty} × ${fmtInr(unitPrice)})</i>`
-    : `💳 <b>Amount:</b> <b>${fmtInr(amount)}</b>`;
+    ? `💰 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b> <i>(${qty} × ${fmtInr(unitPrice)})</i>`
+    : `💰 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b>`;
 
   const mins = Math.max(1, Math.ceil(remainingSec / 60));
   const expClock = formatIstTimeShort(expiresAt);
-  let timerLine = `⏳ <b>Expires in:</b> ${mins} min (${expClock})`;
+  let timerLine = `⏳ <b>Valid For:</b> ${mins} min (until ${expClock})`;
   if (remainingSec <= 65) {
-    timerLine = `🚨 <b>1 min left!</b> Pay before ${expClock}`;
+    timerLine = `🚨 <b>ONLY 1 MIN LEFT!</b> Pay before ${expClock}`;
   } else if (cfg.orderTimeoutMin <= 5 && remainingSec <= 125) {
-    timerLine = `⚠️ <b>2 min left!</b> Pay before ${expClock}`;
+    timerLine = `⚠️ <b>2 MIN LEFT!</b> Complete payment before ${expClock}`;
   } else if (cfg.orderTimeoutMin > 5 && remainingSec <= 305) {
-    timerLine = `⚠️ <b>5 min left!</b> Pay before ${expClock}`;
+    timerLine = `⚠️ <b>5 MIN LEFT!</b> Complete payment before ${expClock}`;
   }
+
+  const manualAmountNote = cfg.paytmPrefillAmount
+    ? `📲 Scan QR with any UPI app and confirm exact <b>${fmtInr(amount)}</b>.`
+    : `⚠️ <b>MANUAL AMOUNT:</b> Scan QR &amp; khud exact <b>${fmtInr(amount)}</b> bharna hai!`;
 
   return (
     `${header}\n\n` +
-    `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
+    `<blockquote>` +
+    `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
     `${amountLine}\n` +
-    `${timerLine}\n\n` +
-    `📲 Scan with any UPI app · Key delivers automatically.`
+    `${timerLine}\n` +
+    `${manualAmountNote}` +
+    `</blockquote>\n\n` +
+    `<blockquote expandable>` +
+    `📲 <b>HOW TO PAY (TAP TO EXPAND)</b>\n` +
+    `1. Scan this Paytm QR in <b>PhonePe, GPay, Paytm, FamPay</b>, or any UPI app.\n` +
+    `2. Manually enter exact <b>${fmtInr(amount)}</b> (kam ya zyada amount mat bharna).\n` +
+    `3. Order ID <code>${orderId}</code> auto-linked hai — payment hote hi key automatically aa jayegi.\n` +
+    `4. Paid already? Tap <b>🔄 Check Payment</b> below. Do NOT pay after expiry!` +
+    `</blockquote>`
   );
 }
 
@@ -1424,8 +1453,11 @@ function buildActiveOrderKb(orderId: string): InlineKeyboard {
 function buildExpiredCaption(order: BotOrderRow, reasonText: string): string {
   return (
     `❌ <b>QR Expired — Do Not Pay</b>\n\n` +
-    `🧾 <code>${order.order_id}</code> · ${fmtInr(Number(order.amount))}\n` +
-    `<i>${esc(reasonText)}</i>\n\n` +
+    `<blockquote>` +
+    `🧾 <b>Order ID:</b> <code>${order.order_id}</code>\n` +
+    `💰 <b>Amount:</b> ${fmtInr(Number(order.amount))}\n` +
+    `📌 <b>Status:</b> ${esc(reasonText)}` +
+    `</blockquote>\n\n` +
     `Tap below to generate a fresh QR.`
   );
 }
@@ -1446,11 +1478,11 @@ async function sendPaymentQr(
   user: TgUser,
   requestedQty: number,
 ): Promise<void> {
-  if (!isPayuConfigured(cfg)) {
+  if (!isPaytmConfigured(cfg)) {
     await sendText(
       cfg.botToken,
       user.id,
-      "⚠️ Payment gateway (PayU) is not configured yet. Please contact the administrator.",
+      "⚠️ Paytm payment gateway is not configured yet. Please contact the administrator.",
     );
     return;
   }
@@ -1459,7 +1491,7 @@ async function sendPaymentQr(
   const isBulk = qty > 1;
   if (isBulk && qty < cfg.bulkMin) qty = cfg.bulkMin;
 
-  // Anti-ban safeguard: prevent abandoned QR spam (daily unpaid cap & cooldown)
+  // Lightweight spam guard (keeps unpaid spam in check without annoying real buyers)
   if (!isAdminUser(user.id, cfg)) {
     const rateRows = (await sql`
       SELECT
@@ -1473,11 +1505,11 @@ async function sendPaymentQr(
       await sendText(
         cfg.botToken,
         user.id,
-        `⏳ You have reached today's unpaid QR limit (${cfg.maxUnpaidPerDay}). Please contact support or try again tomorrow.`,
+        `⏳ Daily unpaid QR limit (${cfg.maxUnpaidPerDay}) reached. Please contact support or try again tomorrow.`,
       );
       return;
     }
-    if (r?.last_unpaid_at) {
+    if (r?.last_unpaid_at && cfg.orderCooldownSec > 0) {
       const elapsedSec = Math.floor((Date.now() - new Date(r.last_unpaid_at).getTime()) / 1000);
       if (elapsedSec >= 0 && elapsedSec < cfg.orderCooldownSec) {
         await sendText(
@@ -1494,6 +1526,7 @@ async function sendPaymentQr(
   const amount = Math.round(unitPrice * qty * 100) / 100;
   const orderType = isBulk ? "bulk" : "single";
 
+  // Cancel any older pending order and swap its QR photo to Expired so user never scans an old QR
   const oldOrders = (await sql`
     UPDATE public.bot_orders
     SET status = 'cancelled'
@@ -1501,11 +1534,10 @@ async function sendPaymentQr(
     RETURNING *
   `) as BotOrderRow[];
 
-  const payuCfg = toPayuConfig(cfg);
   for (const old of oldOrders) {
-    lastPayuOrderCheckMap.delete(old.order_id);
+    lastPaytmOrderCheckMap.delete(old.order_id);
+    underpaidNotifiedOrders.delete(old.order_id);
     await deleteMsg(cfg.botToken, old.qr_chat_id, old.warn_msg_id);
-    await expirePayuPaymentLink(payuCfg, old.payu_invoice || old.order_id);
     await swapQrMessageWithStatusBanner(
       cfg.botToken,
       old,
@@ -1521,84 +1553,56 @@ async function sendPaymentQr(
   const refCode = userRows[0]?.ref_code ?? null;
 
   const orderId = newOrderId();
-  const initialExpiresAt = new Date(Date.now() + cfg.orderTimeoutMin * 60 * 1000);
+  const expiresAt = new Date(Date.now() + cfg.orderTimeoutMin * 60 * 1000);
 
-  const loadingMsg = await sendText(
-    cfg.botToken,
-    user.id,
-    `⏳ Generating UPI QR for <b>${fmtInr(amount)}</b>...`,
-  );
-
-  const payuRes = await createPayuOrderAndQr(payuCfg, {
-    orderId,
-    amount,
-    quantity: qty,
-    userId: user.id,
-    firstName: user.first_name,
-    username: user.username,
-    expiresAt: initialExpiresAt,
-  });
-
-  if (loadingMsg) {
-    await deleteMsg(cfg.botToken, loadingMsg.chat.id, loadingMsg.message_id);
-  }
-
-  if (!payuRes.ok || !payuRes.paymentLink || !payuRes.invoiceNumber) {
-    console.error("[bot] PayU order creation failed:", orderId, payuRes.error);
+  const paytmCfg = toPaytmConfig(cfg);
+  warmPaytmCheckApi(paytmCfg);
+  const qrRes = await createPaytmOrderQr(paytmCfg, { orderId, amount });
+  if (!qrRes.ok || !qrRes.qrPng || !qrRes.upiUri) {
+    console.error("[bot] Paytm QR generation failed:", orderId, qrRes.error);
     await sendText(
       cfg.botToken,
       user.id,
-      `⚠️ Could not generate payment QR right now. Please try again in a few seconds.\n<i>Ref: ${esc(payuRes.error || "Gateway Error")}</i>`,
+      `⚠️ Could not generate Paytm QR right now. Please try again.\n<i>Ref: ${esc(qrRes.error || "QR Error")}</i>`,
     );
     return;
   }
 
-  // Sync Telegram expiry to PayU's exact live 5:00 QR timer (minus 8s safety buffer)
-  const maxAllowedSec = Math.max(60, cfg.orderTimeoutMin * 60 - 8);
-  const effectiveRemainingSec =
-    typeof payuRes.qrRemainingSec === "number" && payuRes.qrRemainingSec >= 45
-      ? Math.min(maxAllowedSec, payuRes.qrRemainingSec - 8)
-      : maxAllowedSec;
-  const effectiveExpiresAt = new Date(Date.now() + effectiveRemainingSec * 1000);
-
+  const remainingSec = Math.max(60, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
   const caption = buildCheckoutCaption(
     cfg,
     orderId,
     qty,
     unitPrice,
     amount,
-    effectiveExpiresAt,
-    effectiveRemainingSec,
+    expiresAt,
+    remainingSec,
   );
   const qrKb = buildActiveOrderKb(orderId);
 
-  let sent: TgMessage | null = payuRes.qrPng
-    ? await sendPhotoBuffer(cfg.botToken, user.id, payuRes.qrPng, `QR_${orderId}.png`, caption, qrKb)
-    : null;
-  const sentAsPhoto = Boolean(sent && payuRes.qrPng);
+  const sent = await sendPhotoBuffer(
+    cfg.botToken,
+    user.id,
+    qrRes.qrPng,
+    `Paytm_QR_${orderId}.png`,
+    caption,
+    qrKb,
+  );
 
-  // Graceful fallback ONLY if direct UPI QR capture failed — NEVER send a fake URL QR!
   if (!sent) {
-    console.warn("[bot] Direct UPI QR photo unavailable for", orderId, "method=", payuRes.method, "err=", payuRes.error);
-    const fallbackKb: InlineKeyboard = {
-      inline_keyboard: [
-        [btnUrl(`💳 Open UPI QR (${fmtInr(amount)})`, payuRes.paymentLink, "primary")],
-        [btnBlue("🔄 Check Payment Status", `chk:${orderId}`)],
-        [btnRed("❌ Cancel Order", `cancel:${orderId}`)],
-      ],
-    };
-
-    const fallbackNote =
-      `\n\nTap <b>Open UPI QR</b> above → select <b>UPI</b> to pay. Key delivers automatically.`;
-
-    sent = await sendText(cfg.botToken, user.id, `${caption}${fallbackNote}`, fallbackKb);
+    await sendText(
+      cfg.botToken,
+      user.id,
+      "⚠️ Could not send QR image to Telegram. Please tap Buy Keys again.",
+    );
+    return;
   }
 
   await sql`
     INSERT INTO public.bot_orders (
       order_id, user_id, username, quantity, unit_price, amount,
       order_type, ref_code, status, qr_chat_id, qr_msg_id,
-      payu_invoice, payu_link, upi_uri, expires_at, qr_is_photo
+      upi_uri, expires_at, qr_is_photo
     )
     VALUES (
       ${orderId},
@@ -1610,13 +1614,11 @@ async function sendPaymentQr(
       ${orderType},
       ${refCode},
       'pending',
-      ${sent ? String(sent.chat.id) : null}::bigint,
-      ${sent ? String(sent.message_id) : null}::bigint,
-      ${payuRes.invoiceNumber},
-      ${payuRes.paymentLink},
-      ${payuRes.upiUri},
-      ${effectiveExpiresAt.toISOString()}::timestamptz,
-      ${sentAsPhoto}
+      ${String(sent.chat.id)}::bigint,
+      ${String(sent.message_id)}::bigint,
+      ${qrRes.upiUri},
+      ${expiresAt.toISOString()}::timestamptz,
+      true
     )
   `;
 }
@@ -1648,15 +1650,20 @@ async function deliverOrder(
     }
   }
 
-  lastPayuOrderCheckMap.delete(orderId);
+  lastPaytmOrderCheckMap.delete(orderId);
+  underpaidNotifiedOrders.delete(orderId);
   await deleteMsg(cfg.botToken, order.qr_chat_id, order.warn_msg_id);
   await swapQrMessageWithStatusBanner(
     cfg.botToken,
     order,
     "paid",
-    `✅ <b>Payment Confirmed</b>\n` +
-      `🧾 <code>${orderId}</code> · <b>${fmtInr(Number(order.amount) || 0)}</b>\n` +
-      `🔑 Key delivered below.`,
+    `✅ <b>Payment Confirmed</b>\n\n` +
+      `<blockquote>` +
+      `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
+      `💰 <b>Paid:</b> <b>${fmtInr(Number(order.amount) || 0)}</b>\n` +
+      `🔖 <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>` +
+      `</blockquote>\n\n` +
+      `🔑 <i>Your key has been delivered below — do not pay again.</i>`,
   );
 
   const qty = Number(order.quantity) || 1;
@@ -1731,12 +1738,23 @@ async function deliverOrder(
     await sendText(
       cfg.botToken,
       userId,
-      `🎉 <b>Payment Successful!</b>\n\n` +
-        `🧾 <code>${orderId}</code> · <b>${fmtInr(amount)}</b>\n\n` +
+      `🎉 <b>PAYMENT CONFIRMED!</b>\n\n` +
+        `<blockquote>` +
+        `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
+        `💰 <b>Paid:</b> <b>${fmtInr(amount)}</b>\n` +
+        `🔖 <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>\n\n` +
         `🔑 <b>Your Access Key:</b>\n` +
-        `<blockquote><code>${esc(singleKey)}</code></blockquote>\n` +
-        `<i>1 device only · Tap below to copy</i>`,
+        `<code>${esc(singleKey)}</code>` +
+        `</blockquote>\n\n` +
+        `<blockquote expandable>` +
+        `🛡️ <b>HOW TO ACTIVATE (TAP TO EXPAND)</b>\n` +
+        `1. Tap <b>📋 Copy Access Key</b> below.\n` +
+        `2. Open <b>${esc(cfg.websiteUrl.replace(/^https?:\/\//i, ""))}</b> &amp; paste your key.\n` +
+        `3. Tap <b>Unlock</b> — 1 key works on 1 device only.\n` +
+        `4. Past keys stay saved anytime under <b>🔑 My Orders</b>.` +
+        `</blockquote>`,
       singleKb,
+      CELEBRATION_EFFECT_ID,
     );
   } else {
     let preview = "";
@@ -1744,7 +1762,7 @@ async function deliverOrder(
       const numbered = keys.map((k, idx) => `${idx + 1}. <code>${esc(k)}</code>`).join("\n");
       preview =
         `\n\n<blockquote expandable>` +
-        `🔑 <b>Your ${qty} Keys (Tap to expand)</b>\n` +
+        `🔑 <b>YOUR ${qty} ACCESS KEYS (TAP TO EXPAND)</b>\n` +
         `${numbered}` +
         `</blockquote>`;
     }
@@ -1759,11 +1777,17 @@ async function deliverOrder(
     await sendText(
       cfg.botToken,
       userId,
-      `🎉 <b>Bulk Order Delivered!</b>\n\n` +
-        `🧾 <code>${orderId}</code> · <b>${qty} Keys</b> · <b>${fmtInr(amount)}</b>` +
+      `🎉 <b>BULK ORDER DELIVERED!</b>\n\n` +
+        `<blockquote>` +
+        `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
+        `📦 <b>Quantity:</b> <b>${qty} Keys</b>\n` +
+        `💰 <b>Paid:</b> <b>${fmtInr(amount)}</b>\n` +
+        `🔖 <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>` +
+        `</blockquote>` +
         `${preview}\n\n` +
-        `📄 Keys file attached below.`,
+        `📄 <i>All ${qty} keys are also attached below as a clean <code>.txt</code> file.</i>`,
       bulkKb,
+      CELEBRATION_EFFECT_ID,
     );
 
     const txtContent =
@@ -1810,88 +1834,76 @@ async function deliverOrder(
   return true;
 }
 
+async function notifyUnderpaidOnce(
+  sql: NeonQueryFunction<false, false>,
+  cfg: BotConfig,
+  order: BotOrderRow,
+  paidAmount: number,
+  txnId: string | null,
+): Promise<void> {
+  if (underpaidNotifiedOrders.has(order.order_id)) return;
+  underpaidNotifiedOrders.add(order.order_id);
+
+  const supportUrl = await getSupportUrl(sql, cfg);
+  const expected = Number(order.amount) || 0;
+  const userKb: InlineKeyboard | undefined = supportUrl
+    ? { inline_keyboard: [[btnUrl("💬 Contact Support", supportUrl)]] }
+    : undefined;
+
+  await sendText(
+    cfg.botToken,
+    order.user_id,
+    `⚠️ <b>Incomplete Amount Received</b>\n\n` +
+      `<blockquote>` +
+      `🧾 <b>Order ID:</b> <code>${order.order_id}</code>\n` +
+      `💰 <b>Required Amount:</b> <b>${fmtInr(expected)}</b>\n` +
+      `💸 <b>Received Amount:</b> <b>${fmtInr(paidAmount)}</b>\n` +
+      `🔖 <b>UTR / Ref:</b> <code>${esc(txnId || "—")}</code>` +
+      `</blockquote>\n\n` +
+      `Key auto-deliver sirf exact amount (<b>${fmtInr(expected)}</b>) pay karne par hoti hai. Please contact Support with your Order ID.`,
+    userKb,
+  );
+
+  for (const adminId of cfg.adminIds) {
+    await sendText(
+      cfg.botToken,
+      adminId,
+      `⚠️ <b>UNDERPAID PAYTM ORDER</b>\n\n` +
+        `<blockquote>` +
+        `🧾 <b>Order:</b> <code>${order.order_id}</code>\n` +
+        `👤 <b>Buyer:</b> <code>${order.user_id}</code> (${order.username ? `@${esc(order.username)}` : "No username"})\n` +
+        `💰 <b>Expected:</b> ${fmtInr(expected)} · <b>Paid:</b> ${fmtInr(paidAmount)}\n` +
+        `🔖 <b>UTR:</b> <code>${esc(txnId || "—")}</code>` +
+        `</blockquote>`,
+      { inline_keyboard: [[btnBlue("🔍 Inspect Order", `adm:ord:${order.order_id}`)]] },
+    );
+  }
+}
+
 async function checkSingleOrder(
   sql: NeonQueryFunction<false, false>,
   cfg: BotConfig,
   order: BotOrderRow,
-  source = "payu-auto",
-): Promise<boolean> {
-  if (!isPayuConfigured(cfg)) return false;
-  const invoice = order.payu_invoice || order.order_id;
-  const st = await fetchPayuOrderStatus(toPayuConfig(cfg), invoice, Number(order.amount));
+  source = "paytm-auto",
+): Promise<{ paid: boolean; underpaid: boolean; paidAmount: number; respMsg?: string; error?: string }> {
+  if (!isPaytmConfigured(cfg)) {
+    return { paid: false, underpaid: false, paidAmount: 0, error: "Paytm not configured" };
+  }
+  const st = await fetchPaytmOrderStatus(toPaytmConfig(cfg), order.order_id, Number(order.amount));
   if (st.paid) {
-    return deliverOrder(sql, cfg, order, st.txnId, source);
+    const delivered = await deliverOrder(sql, cfg, order, st.txnId, source);
+    return { paid: delivered, underpaid: false, paidAmount: st.paidAmount, respMsg: st.respMsg };
   }
-  return false;
-}
-
-export async function handlePayuWebhookOrder(
-  invoiceOrOrderId: string,
-  webhookTxnId?: string | null,
-): Promise<{
-  found: boolean;
-  delivered: boolean;
-}> {
-  const cleanId = invoiceOrOrderId.trim();
-  if (!cleanId) return { found: false, delivered: false };
-  const baseCfg = getBotConfig();
-  if (!baseCfg.botToken || !isPayuConfigured(baseCfg)) {
-    return { found: false, delivered: false };
+  if (st.underpaid) {
+    await notifyUnderpaidOnce(sql, cfg, order, st.paidAmount, st.txnId);
+    return { paid: false, underpaid: true, paidAmount: st.paidAmount, respMsg: st.respMsg };
   }
-
-  const sql = await ensureNeonSchema();
-  const cfg = await getEffectiveBotConfig(sql);
-  const rows = (await sql`
-    SELECT * FROM public.bot_orders
-    WHERE order_id = ${cleanId} OR payu_invoice = ${cleanId}
-    LIMIT 1
-  `) as BotOrderRow[];
-  const order = rows[0];
-  if (!order) return { found: false, delivered: false };
-  if (order.status === "paid") return { found: true, delivered: false };
-
-  const invoice = order.payu_invoice || order.order_id;
-  const st = await fetchPayuOrderStatus(toPayuConfig(cfg), invoice, Number(order.amount));
-  if (!st.paid) return { found: true, delivered: false };
-
-  if (order.status === "expired" || order.status === "cancelled") {
-    await sql`
-      UPDATE public.bot_orders
-      SET status = 'pending'
-      WHERE order_id = ${order.order_id} AND status IN ('expired', 'cancelled')
-    `;
-  }
-
-  const delivered = await deliverOrder(
-    sql,
-    cfg,
-    order,
-    st.txnId || webhookTxnId || null,
-    "payu-webhook",
-  );
-  return { found: true, delivered };
-}
-
-export async function getOrderCheckoutUrl(orderId: string): Promise<{
-  payuLink: string;
-  amount: number;
-  status: string;
-} | null> {
-  const cleanId = orderId.trim();
-  if (!cleanId) return null;
-  const sql = await ensureNeonSchema();
-  const rows = (await sql`
-    SELECT payu_link, amount, status
-    FROM public.bot_orders
-    WHERE order_id = ${cleanId}
-    LIMIT 1
-  `) as { payu_link: string | null; amount: string; status: string }[];
-  const row = rows[0];
-  if (!row || !row.payu_link) return null;
   return {
-    payuLink: row.payu_link,
-    amount: Number(row.amount),
-    status: row.status,
+    paid: false,
+    underpaid: false,
+    paidAmount: st.paidAmount,
+    ...(st.respMsg ? { respMsg: st.respMsg } : {}),
+    ...(st.ok ? {} : { error: st.respMsg || st.status }),
   };
 }
 
@@ -1921,8 +1933,8 @@ async function sendExpiryCountdownWarning(
 
   const alertText =
     stage === "1m"
-      ? `🚨 <b>1 min left!</b> Order <code>${order.order_id}</code> (${fmtInr(Number(order.amount))}) expires in 60s — do not pay after expiry.`
-      : `⏳ <b>${displayMins} min left</b> — Order <code>${order.order_id}</code> (${fmtInr(Number(order.amount))}). Complete payment soon.`;
+      ? `🚨 <b>1 min left!</b> Order <code>${order.order_id}</code> (<b>${fmtInr(Number(order.amount))}</b>) expires in 60s — do not pay after expiry.`
+      : `⏳ <b>${displayMins} min left</b> — Order <code>${order.order_id}</code> (<b>${fmtInr(Number(order.amount))}</b>). Pay exact amount soon.`;
 
   let warnMsgId: number | null = order.warn_msg_id ? Number(order.warn_msg_id) : null;
   const chatId = order.qr_chat_id || order.user_id;
@@ -1970,7 +1982,7 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
   expired: number;
 }> {
   const baseCfg = getBotConfig();
-  if (!baseCfg.botToken || !isPayuConfigured(baseCfg)) {
+  if (!baseCfg.botToken || !isPaytmConfigured(baseCfg)) {
     return { checked: 0, delivered: 0, expired: 0 };
   }
 
@@ -1986,7 +1998,6 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
   let delivered = 0;
   let expired = 0;
   const nowMs = Date.now();
-  const payuCfg = toPayuConfig(cfg);
   const minPollGapMs = cfg.pollIntervalSec * 1000;
   const firstWarnSec = cfg.orderTimeoutMin <= 5 ? 120 : 300;
   const firstWarnMins = cfg.orderTimeoutMin <= 5 ? 2 : 5;
@@ -1997,11 +2008,11 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
     const expiresAt = new Date(Number.isFinite(expMs) ? expMs : fallbackExpMs);
     const remainingSec = Math.floor((expiresAt.getTime() - nowMs) / 1000);
 
-    // 1. Expired -> final PayU status check first so last-second payments never get missed!
+    // 1. Expired -> final Paytm order status check first so last-second payments never get missed!
     if (remainingSec <= 0) {
       try {
-        const paid = await checkSingleOrder(sql, cfg, order, "payu-poller-final");
-        if (paid) {
+        const res = await checkSingleOrder(sql, cfg, order, "paytm-poller-final");
+        if (res.paid) {
           delivered += 1;
           continue;
         }
@@ -2018,8 +2029,8 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
 
       if (expRows.length > 0) {
         expired += 1;
-        lastPayuOrderCheckMap.delete(order.order_id);
-        await expirePayuPaymentLink(payuCfg, order.payu_invoice || order.order_id);
+        lastPaytmOrderCheckMap.delete(order.order_id);
+        underpaidNotifiedOrders.delete(order.order_id);
         await deleteMsg(cfg.botToken, order.qr_chat_id, order.warn_msg_id);
         await swapQrMessageWithStatusBanner(
           cfg.botToken,
@@ -2032,18 +2043,18 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
       continue;
     }
 
-    // 2. Automatic PayU status polling (works 100% without PayU Webhook!)
-    const lastCheck = lastPayuOrderCheckMap.get(order.order_id) ?? 0;
+    // 2. Automatic Paytm Order Status Polling
+    const lastCheck = lastPaytmOrderCheckMap.get(order.order_id) ?? 0;
     if (forcePollNow || nowMs - lastCheck >= minPollGapMs) {
-      lastPayuOrderCheckMap.set(order.order_id, nowMs);
+      lastPaytmOrderCheckMap.set(order.order_id, nowMs);
       try {
-        const paid = await checkSingleOrder(sql, cfg, order, "payu-poller");
-        if (paid) {
+        const res = await checkSingleOrder(sql, cfg, order, "paytm-poller");
+        if (res.paid) {
           delivered += 1;
           continue;
         }
       } catch {
-        // Ignore transient PayU network hiccup
+        // Ignore transient network hiccup
       }
     }
 
@@ -2053,7 +2064,7 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
       continue;
     }
 
-    // 4. Fire 2-min (for 5-min QR) or 5-min (for >5-min QR) warning before expiry
+    // 4. Fire 2-min (for <=5m QR) or 5-min (for >5m QR) warning before expiry
     if (remainingSec <= firstWarnSec && remainingSec > 70 && !order.warn_first_sent) {
       await sendExpiryCountdownWarning(sql, cfg, order, "first", firstWarnMins, expiresAt);
     }
@@ -2570,7 +2581,7 @@ async function handleAdminCallback(
     if (o.status === "pending" || o.status === "expired" || o.status === "cancelled") {
       kbRows.push([
         btnBlue("✅ Approve & Deliver", `adm:approve:${orderId}`),
-        btnNeutral("🔍 PayU Check", `adm:payu:${orderId}`),
+        btnNeutral("🔍 Paytm Check", `adm:paytm:${orderId}`),
       ]);
     } else if (o.status === "delivery_failed") {
       kbRows.push([btnBlue("🔁 Retry Key Delivery", `adm:retry:${orderId}`)]);
@@ -2642,27 +2653,27 @@ async function handleAdminCallback(
     return;
   }
 
-  if ((section === "payu" || section === "cf" || section === "paytm") && parts[2]) {
+  if ((section === "paytm" || section === "payu" || section === "cf") && parts[2]) {
     const orderId = parts[2];
     const rows = (await sql`
-      SELECT amount, payu_invoice FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-    `) as { amount: string; payu_invoice: string | null }[];
+      SELECT amount FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
+    `) as { amount: string }[];
     const expected = rows[0] ? Number(rows[0].amount) : cfg.singlePrice;
-    const invoice = rows[0]?.payu_invoice || orderId;
-    const st = await fetchPayuOrderStatus(toPayuConfig(cfg), invoice, expected);
-    const masked = cfg.payuClientSecret
-      ? st.raw.split(cfg.payuClientSecret).join("***SECRET***")
-      : st.raw;
+    const st = await fetchPaytmOrderStatus(toPaytmConfig(cfg), orderId, expected);
+    const masked = cfg.paytmMid ? st.raw.split(cfg.paytmMid).join("***MID***") : st.raw;
     await editOrSend(
       cfg.botToken,
       chatId,
       msgId,
-      `🔍 <b>PAYU STATUS CHECK</b>\n` +
+      `🔍 <b>PAYTM STATUS CHECK</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
-        `🧾 Order: <code>${orderId}</code>\n` +
-        `📡 Status: <b>${esc(st.status)}</b> · Paid: <b>${st.paid}</b>\n` +
-        `🔖 Txn/UTR: <code>${esc(st.txnId || "—")}</code>\n\n` +
-        `<blockquote expandable><pre>${esc(masked.slice(0, 2400))}</pre></blockquote>`,
+        `<blockquote>` +
+        `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
+        `📡 <b>Status:</b> <b>${esc(st.status)}</b> · Paid: <b>${st.paid}</b>${st.underpaid ? ` (⚠️ Underpaid: ${fmtInr(st.paidAmount)})` : ""}\n` +
+        `💰 <b>Expected:</b> ${fmtInr(expected)} · <b>Received:</b> ${fmtInr(st.paidAmount)}\n` +
+        `🔖 <b>UTR / Txn:</b> <code>${esc(st.txnId || "—")}</code>` +
+        `</blockquote>\n\n` +
+        `<blockquote expandable><pre>${esc(masked.slice(0, 2200))}</pre></blockquote>`,
       { inline_keyboard: [[btnRed("❌ Back to Order", `adm:ord:${orderId}`)]] },
     );
     return;
@@ -2745,16 +2756,18 @@ async function handleAdminCallback(
         `🗄️ <b>Database:</b> ✅ Neon PostgreSQL (Direct Key Sync)\n` +
         `📡 <b>Webhook:</b> <code>${esc(whUrl)}</code>\n` +
         `📬 <b>Pending Updates:</b> ${pendingCnt}\n` +
-        `💳 <b>Gateway:</b> PayU OneAPI (${cfg.payuEnv.toUpperCase()}) · MID: <code>${esc(cfg.payuMid || "Not Set")}</code>\n` +
-        `📲 <b>Direct QR Extractor:</b> ${cfg.enableQrExtractor ? "Enabled ✅" : "Link Only"} · Expiry: <b>${cfg.orderTimeoutMin}m</b>\n` +
-        `⚡ <b>Auto-Verification:</b> Active Poller (every ${cfg.pollIntervalSec}s — Webhook Optional)\n` +
+        `💳 <b>Gateway:</b> Paytm Merchant QR (OrderID + ${cfg.paytmPrefillAmount ? "Auto Amount" : "Manual Amount"})\n` +
+        `🆔 <b>Paytm MID:</b> <code>${esc(cfg.paytmMid ? `${cfg.paytmMid.slice(0, 4)}••••${cfg.paytmMid.slice(-4)}` : "Not Set")}</code>\n` +
+        `📲 <b>Paytm UPI:</b> <code>${esc(cfg.paytmUpi || "Not Set")}</code>\n` +
+        `🔗 <b>Check API:</b> <code>${esc(cfg.paytmCheckApi)}</code>\n` +
+        `⏳ <b>QR Expiry:</b> ${cfg.orderTimeoutMin}m · <b>Auto-Poll:</b> every ${cfg.pollIntervalSec}s\n` +
         `⚡ <b>Single Price:</b> ${fmtInr(cfg.singlePrice)}\n` +
         `💎 <b>Bulk Price:</b> ${fmtInr(cfg.bulkPrice)} (Min ${cfg.bulkMin} · Max ${cfg.bulkMax})\n` +
         `🛡️ <b>Key Validity:</b> ${cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} days`}` +
         `</blockquote>`,
       {
         inline_keyboard: [
-          [btnBlue("🔄 Sweep Pending Payments", "adm:sweep"), btnBlue("🔌 Test PayU API", "adm:test_payu")],
+          [btnBlue("🔄 Sweep Pending Payments", "adm:sweep"), btnBlue("🔌 Test Paytm API", "adm:test_paytm")],
           [btnNeutral("🔄 Refresh", "adm:health"), btnRed("❌ Back to Admin", "adm:home")],
         ],
       },
@@ -2762,21 +2775,24 @@ async function handleAdminCallback(
     return;
   }
 
-  if (section === "test_payu") {
-    const res = await verifyPayuConnection(toPayuConfig(cfg));
+  if (section === "test_paytm") {
+    const res = await verifyPaytmConnection(toPaytmConfig(cfg));
     await editOrSend(
       cfg.botToken,
       chatId,
       msgId,
       res.ok
-        ? `✅ <b>PAYU ONEAPI CONNECTED</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
-            `• <b>Environment:</b> <code>${res.env}</code>\n` +
-            `• <b>MID:</b> <code>${esc(res.mid)}</code>\n` +
-            `• <b>Status:</b> OAuth Bearer token verified successfully.`
-        : `❌ <b>PAYU AUTH FAILED</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
-            `• <b>Environment:</b> <code>${res.env}</code>\n` +
-            `• <b>MID:</b> <code>${esc(res.mid || "Not Set")}</code>\n` +
-            `• <b>Error:</b> <code>${esc(res.error || "Unknown error")}</code>`,
+        ? `✅ <b>PAYTM API CONNECTED</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
+            `<blockquote>` +
+            `• <b>UPI ID:</b> <code>${esc(res.upiId)}</code>\n` +
+            `• <b>Endpoint:</b> <code>${esc(res.endpointUsed)}</code>\n` +
+            `• <b>Result:</b> ${esc(res.detail)}` +
+            `</blockquote>`
+        : `❌ <b>PAYTM API CHECK FAILED</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
+            `<blockquote>` +
+            `• <b>Endpoint:</b> <code>${esc(res.endpointUsed || "—")}</code>\n` +
+            `• <b>Error:</b> ${esc(res.detail)}` +
+            `</blockquote>`,
       { inline_keyboard: [[btnRed("❌ Back to System Health", "adm:health")]] },
     );
     return;
@@ -3107,14 +3123,22 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         await answerCb(cfg.botToken, q.id, `Order status: ${order.status}`, true);
         return;
       }
-      const paid = await checkSingleOrder(sql, cfg, order, "payu-user-check");
-      if (paid) {
+      const chk = await checkSingleOrder(sql, cfg, order, "paytm-user-check");
+      if (chk.paid) {
         await answerCb(cfg.botToken, q.id, "✅ Payment verified! Delivering your key...");
-      } else {
+      } else if (chk.underpaid) {
         await answerCb(
           cfg.botToken,
           q.id,
-          "⏳ Payment not detected yet. If you just paid, wait 10–15 seconds and tap again.",
+          `⚠️ Received ${fmtInr(chk.paidAmount)} instead of ${fmtInr(Number(order.amount))}. Contact support with Order ID.`,
+          true,
+        );
+      } else {
+        const hint = chk.respMsg ? ` (${chk.respMsg.slice(0, 80)})` : "";
+        await answerCb(
+          cfg.botToken,
+          q.id,
+          `⏳ Payment not detected yet${hint}. If you just paid the exact amount, wait 5–10 seconds and tap again.`,
           true,
         );
       }
@@ -3138,8 +3162,8 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       );
       const ord = cancelled[0];
       if (ord) {
-        lastPayuOrderCheckMap.delete(ord.order_id);
-        await expirePayuPaymentLink(toPayuConfig(cfg), ord.payu_invoice || ord.order_id);
+        lastPaytmOrderCheckMap.delete(ord.order_id);
+        underpaidNotifiedOrders.delete(ord.order_id);
         await deleteMsg(cfg.botToken, ord.qr_chat_id, ord.warn_msg_id);
         await swapQrMessageWithStatusBanner(
           cfg.botToken,
@@ -3266,18 +3290,15 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         return;
       }
       const rows = (await sql`
-        SELECT amount, payu_invoice FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-      `) as { amount: string; payu_invoice: string | null }[];
+        SELECT amount FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
+      `) as { amount: string }[];
       const expected = rows[0] ? Number(rows[0].amount) : cfg.singlePrice;
-      const invoice = rows[0]?.payu_invoice || orderId;
-      const st = await fetchPayuOrderStatus(toPayuConfig(cfg), invoice, expected);
-      const masked = cfg.payuClientSecret
-        ? st.raw.split(cfg.payuClientSecret).join("***SECRET***")
-        : st.raw;
+      const st = await fetchPaytmOrderStatus(toPaytmConfig(cfg), orderId, expected);
+      const masked = cfg.paytmMid ? st.raw.split(cfg.paytmMid).join("***MID***") : st.raw;
       await sendText(
         cfg.botToken,
         user.id,
-        `status=${esc(st.status)} paid=${st.paid} txn=${esc(st.txnId ?? "none")}\n\n<blockquote expandable><pre>${esc(masked.slice(0, 3200))}</pre></blockquote>`,
+        `status=${esc(st.status)} paid=${st.paid} amount=${st.paidAmount}/${expected} txn=${esc(st.txnId ?? "none")}\n\n<blockquote expandable><pre>${esc(masked.slice(0, 3000))}</pre></blockquote>`,
       );
       return;
     }
@@ -3572,16 +3593,16 @@ export async function registerTelegramWebhook(origin: string): Promise<{
 
 export async function getTelegramWebhookStatus(): Promise<{
   configured: boolean;
-  payuConfigured: boolean;
+  paytmConfigured: boolean;
   webhookUrl: string;
   botUsername: string;
   pendingUpdates: number;
 }> {
   const cfg = getBotConfig();
   const configured = Boolean(cfg.botToken);
-  const payuConfigured = isPayuConfigured(cfg);
+  const paytmConfigured = isPaytmConfigured(cfg);
   if (!configured) {
-    return { configured, payuConfigured, webhookUrl: "", botUsername: "", pendingUpdates: 0 };
+    return { configured, paytmConfigured, webhookUrl: "", botUsername: "", pendingUpdates: 0 };
   }
 
   const [wh, username] = await Promise.all([
@@ -3591,7 +3612,7 @@ export async function getTelegramWebhookStatus(): Promise<{
 
   return {
     configured,
-    payuConfigured,
+    paytmConfigured,
     webhookUrl: wh.ok && wh.result?.url ? wh.result.url : "",
     botUsername: username,
     pendingUpdates: wh.ok ? (wh.result?.pending_update_count ?? 0) : 0,

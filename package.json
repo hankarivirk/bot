@@ -1,6 +1,6 @@
 {
-  "name": "zimbola-bot-railway",
-  "version": "3.0.0",
+  "name": "zimbola-bot-railway-paytm",
+  "version": "4.0.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -13,9 +13,6 @@
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.0",
-    "jsqr": "^1.4.0",
-    "playwright": "^1.50.0",
-    "pngjs": "^7.0.0",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {

@@ -1,7 +1,8 @@
-# ZimbolaClux Telegram Bot — PayU OneAPI Edition (Upgraded from v7)
+# ZimbolaClux Telegram Bot — Paytm Merchant QR + Check API Edition
 
-All original v7 features (colored buttons, expandable blockquotes, tutorial videos, live pricing sync, seller referral links, broadcast, admin panel) preserved 100%, with Cashfree replaced by **PayU OneAPI (Client ID + Client Secret + MID)**:
+Built for **Paytm OrderID + Manual Amount Fill** using `https://thedrunkbots-pay-check-api.onrender.com/?mid=<MID>&oid=<ORDERID>`, Neon PostgreSQL direct key sync, Telegram Article cards (`<blockquote>` / `<blockquote expandable>`), and `🎉` celebration animations on key delivery.
 
-- **Zero Webhook Required:** Automatic PayU status poller (`POLL_INTERVAL_SEC=8`) + instant user **🔄 Check Payment Status** button + final check right before expiry deliver keys automatically without configuring any PayU webhook!
-- **Real Direct Scannable UPI QR:** Playwright opens `payu.in/invoice/...` → clicks `MAKE PAYMENT` → waits for redirect to `api.payu.in/public/#/` → clicks **UPI** → extracts the genuine `upi://pay?...` QR (or white-padded verified PayU QR PNG). Never encodes a website link as a fake QR.
-- **5-Min Countdown + In-Place Expired Banner Swap:** Live 2-min & 1-min warnings + PayU server-side link deactivation + in-place `qr-expired.png` / `qr-paid.png` photo replacement.
+## Railway Environment Variables
+- `BOT_TOKEN`, `ADMIN_ID`, `DATABASE_URL`, `ACCESS_SESSION_SECRET`
+- `PAYTM_MID`, `PAYTM_UPI`
+- Pre-set defaults (no need to change): `PAYTM_CHECK_API=https://thedrunkbots-pay-check-api.onrender.com/`, `PAYTM_PREFILL_AMOUNT=false`, `PAYTM_PAYEE_NAME=Paytm`, `PAYTM_TXN_NOTE=Verified Paytm Account`, `ORDER_TIMEOUT_MIN=5`, `POLL_INTERVAL_SEC=5`

@@ -2,11 +2,8 @@ FROM node:20-bookworm-slim
 
 WORKDIR /app
 
-ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-
 COPY package.json ./
-RUN npm install --no-audit --no-fund \
-  && npx playwright install --with-deps chromium
+RUN npm install --no-audit --no-fund
 
 COPY tsconfig.json ./
 COPY src ./src
