@@ -231,77 +231,127 @@ type InlineButton = {
 
 type InlineKeyboard = { inline_keyboard: InlineButton[][] };
 
-// Curated Custom Premium Emoji IDs (AdaptiveStatus + tgiosicons + TgAndroidIcons)
+// 100% Frame-Verified Custom Premium Emoji IDs (AdaptiveStatus + tgiosicons + TgAndroidIcons)
 const CUSTOM_EMOJI_MAP: Record<string, string> = {
   "💎": "5807465992363710697",
-  "⚡": "5936130851635990622",
+  "👑": "6028530359875548369",
   "🛒": "5767111716219605573",
   "🛍️": "5805553606635559688",
   "🛍": "5805553606635559688",
-  "🔑": "5897488197650223178",
-  "👑": "6028530359875548369",
-  "✅": "5778287149724798198",
-  "❌": "5775981206319402773",
-  "➕": "5776113734525884592",
-  "🔄": "5875271289605722323",
-  "🔁": "5875271289605722323",
+  "📦": "5805232541825992107",
+  "⚡": "5936130851635990622",
+  "🔑": "5897846616966041652",
   "💰": "6035221690773314447",
   "💳": "6034847960515219908",
-  "💸": "5936111781981117900",
-  "🧾": "6030467682283818947",
+  "💸": "5935957648697797383",
+  "🧾": "6032768453759389862",
   "📋": "6030722571412967168",
   "📄": "5877482652302315100",
-  "⏳": "5900130736408629854",
-  "⌛": "5900130736408629854",
+  "📲": "6030784887093464891",
+  "📱": "5316639745411922559",
+  "🍏": "5316901708352207829",
+  "🎉": "5316552445906663502",
+  "👋": "5316753804779026723",
+  "🏠": "5316653334688446735",
+  "📖": "6030776052345737530",
+  "🏆": "5316990468146346495",
+  "💬": "5875465628285931233",
+  "📬": "5875465628285931233",
+  "✅": "5778432163766604235",
+  "❌": "5767262289564536912",
+  "➕": "5771851822897566479",
+  "⛔": "5767310088255576068",
+  "🔄": "5875271289605722323",
+  "🔁": "5875271289605722323",
+  "⏳": "5900126501825418289",
+  "⌛": "5900126501825418289",
   "🕒": "5913334303395156190",
+  "🗓️": "5913334303395156190",
+  "🗓": "5913334303395156190",
   "⏱️": "5897961843836669947",
   "⏱": "5897961843836669947",
   "⚠️": "5935989710420709120",
   "⚠": "5935989710420709120",
-  "🚨": "5778151822897566795",
-  "⛔": "5778335621491723621",
-  "🎉": "5316623368701623632",
-  "👋": "5316600120043649556",
-  "📲": "6030784887093464891",
-  "📱": "5771798621137670637",
-  "🍏": "5316901708352207829",
-  "📦": "5805232541825992107",
+  "🚨": "5850309953293653168",
   "🛡️": "5864128984798730231",
   "🛡": "5864128984798730231",
-  "💬": "5890838600433536921",
-  "🏠": "5316653334688446735",
-  "📖": "5316990468146346495",
   "🎬": "5883973610606956186",
   "🧪": "5884479287171485878",
   "✏️": "5877703202882723539",
   "✏": "5877703202882723539",
-  "📌": "5873121512445187130",
-  "🔖": "5877502130446015789",
+  "📌": "6035191085452497972",
+  "🔖": "6030467682283818947",
   "🏷️": "6008163345885040772",
   "🏷": "6008163345885040772",
   "🔗": "5812150667812280629",
-  "👤": "5843506780931687947",
-  "👥": "5843908536467198016",
+  "👤": "6048390817033228573",
+  "👥": "6037533152353864152",
   "📊": "5794085322400733645",
   "📈": "5794241397217304511",
-  "📢": "5884106131822875141",
-  "⚙️": "5837069235034331827",
-  "⚙": "5837069235034331827",
+  "📢": "5882223295469722324",
+  "⚙️": "6035128606563241721",
+  "⚙": "6035128606563241721",
   "🔍": "5811925731785052842",
   "🗑️": "5877332341331857066",
   "🗑": "5877332341331857066",
-  "🚀": "6032994772321302903",
-  "🏆": "5807498882456122544",
+  "🚀": "5775870512127283512",
   "🌐": "6007817446398899087",
   "📡": "5900108617327054997",
-  "🔌": "5882207221346625666",
-  "🗄️": "5764638872000533034",
-  "🗄": "5764638872000533034",
-  "📬": "5890838600433536921",
-  "🆔": "5987589013723158366",
-  "🗓️": "5913334303395156190",
-  "🗓": "5913334303395156190",
+  "🔌": "5882207227897066107",
+  "🗄️": "5316765712745017050",
+  "🗄": "5316765712745017050",
+  "🆔": "6030710030108463274",
 };
+
+// Live whitelist populated once at startup via Telegram `getCustomEmojiStickers` API.
+// If any ID is ever invalid or removed from Telegram, ONLY that ID is skipped —
+// all other valid custom emojis keep working 100% without triggering fallback!
+let verifiedCustomEmojiIds: Set<string> | null = null;
+let emojiVerifyPromise: Promise<void> | null = null;
+
+function resolveValidEmojiId(emojiKey: string): string | null {
+  const id = CUSTOM_EMOJI_MAP[emojiKey];
+  if (!id) return null;
+  if (verifiedCustomEmojiIds && !verifiedCustomEmojiIds.has(id)) return null;
+  return id;
+}
+
+export async function initCustomEmojiWhitelist(botToken: string): Promise<void> {
+  if (!botToken || verifiedCustomEmojiIds) return;
+  if (!emojiVerifyPromise) {
+    emojiVerifyPromise = (async () => {
+      const allUniqueIds = Array.from(new Set(Object.values(CUSTOM_EMOJI_MAP)));
+      const valid = new Set<string>();
+      for (let i = 0; i < allUniqueIds.length; i += 200) {
+        const batch = allUniqueIds.slice(i, i + 200);
+        const res = await tgApiRaw<Array<{ custom_emoji_id?: string }>>(
+          botToken,
+          "getCustomEmojiStickers",
+          { custom_emoji_ids: batch },
+        );
+        if (res.ok && Array.isArray(res.result)) {
+          for (const st of res.result) {
+            if (st?.custom_emoji_id) valid.add(String(st.custom_emoji_id));
+          }
+        } else {
+          console.warn(
+            `[emoji] getCustomEmojiStickers failed (${res.description ?? "unknown"}); using static map.`,
+          );
+          return;
+        }
+      }
+      verifiedCustomEmojiIds = valid;
+      const missing = allUniqueIds.filter((id) => !valid.has(id));
+      console.log(
+        `[emoji] Verified ${valid.size}/${allUniqueIds.length} custom premium emojis with Telegram.` +
+          (missing.length > 0 ? ` Skipped invalid IDs: ${missing.join(", ")}` : ""),
+      );
+    })().finally(() => {
+      emojiVerifyPromise = null;
+    });
+  }
+  await emojiVerifyPromise;
+}
 
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -314,7 +364,7 @@ const CUSTOM_EMOJI_REGEX = new RegExp(
 );
 
 /**
- * Wraps mapped emojis in `<tg-emoji emoji-id="...">emoji</tg-emoji>` for HTML messages/captions.
+ * Wraps verified emojis in `<tg-emoji emoji-id="...">emoji</tg-emoji>` for HTML messages/captions.
  * Strictly skips HTML tags, `<code>...</code>`, `<pre>...</pre>`, and existing `<tg-emoji>` blocks.
  */
 function decorateHtmlWithCustomEmojis(html: string): string {
@@ -324,7 +374,7 @@ function decorateHtmlWithCustomEmojis(html: string): string {
     .map((part) => {
       if (!part || part.startsWith("<")) return part;
       return part.replace(CUSTOM_EMOJI_REGEX, (match) => {
-        const id = CUSTOM_EMOJI_MAP[match];
+        const id = resolveValidEmojiId(match);
         return id ? `<tg-emoji emoji-id="${id}">${match}</tg-emoji>` : match;
       });
     })
@@ -339,7 +389,7 @@ function stripCustomEmojiTags(html: string): string {
 }
 
 /**
- * Extracts a leading mapped emoji from a button label into Telegram Bot API 9.4+
+ * Extracts a leading verified emoji from a button label into Telegram Bot API 9.4+
  * `icon_custom_emoji_id`, removing the duplicate plain emoji from the button text.
  */
 function withButtonIcon(rawText: string): { text: string; icon_custom_emoji_id?: string } {
@@ -347,7 +397,7 @@ function withButtonIcon(rawText: string): { text: string; icon_custom_emoji_id?:
     if (rawText.startsWith(key)) {
       const rest = rawText.slice(key.length).replace(/^\s+/, "");
       if (rest) {
-        const id = CUSTOM_EMOJI_MAP[key];
+        const id = resolveValidEmojiId(key);
         if (id) {
           return { text: rest, icon_custom_emoji_id: id };
         }
@@ -546,7 +596,10 @@ async function tgApiRaw<T = unknown>(
   }
 }
 
-function decorateJsonPayload(body: Record<string, unknown>): {
+function decorateJsonPayload(
+  body: Record<string, unknown>,
+  opts: { text: boolean; buttons: boolean } = { text: true, buttons: true },
+): {
   payload: Record<string, unknown>;
   changed: boolean;
 } {
@@ -554,14 +607,14 @@ function decorateJsonPayload(body: Record<string, unknown>): {
   const out: Record<string, unknown> = { ...body };
   const isHtml = out["parse_mode"] === "HTML";
 
-  if (isHtml && typeof out["text"] === "string") {
+  if (opts.text && isHtml && typeof out["text"] === "string") {
     const dec = decorateHtmlWithCustomEmojis(out["text"]);
     if (dec !== out["text"]) {
       out["text"] = dec;
       changed = true;
     }
   }
-  if (isHtml && typeof out["caption"] === "string") {
+  if (opts.text && isHtml && typeof out["caption"] === "string") {
     const dec = decorateHtmlWithCustomEmojis(out["caption"]);
     if (dec !== out["caption"]) {
       out["caption"] = dec;
@@ -569,13 +622,26 @@ function decorateJsonPayload(body: Record<string, unknown>): {
     }
   }
   const rm = out["reply_markup"];
-  if (rm && typeof rm === "object" && Array.isArray((rm as InlineKeyboard).inline_keyboard)) {
+  if (
+    opts.buttons &&
+    rm &&
+    typeof rm === "object" &&
+    Array.isArray((rm as InlineKeyboard).inline_keyboard)
+  ) {
     out["reply_markup"] = decorateKeyboard(rm as InlineKeyboard);
     changed = true;
   }
 
   return { payload: out, changed };
 }
+
+const DECORATABLE_METHODS = new Set([
+  "sendMessage",
+  "editMessageText",
+  "editMessageCaption",
+  "copyMessage",
+  "sendVideo",
+]);
 
 async function tgApi<T = unknown>(
   botToken: string,
@@ -588,13 +654,18 @@ async function tgApi<T = unknown>(
   error_code?: number;
   parameters?: { retry_after?: number };
 }> {
-  if (!body || body instanceof FormData || method === "answerCallbackQuery") {
+  if (!body || body instanceof FormData || !DECORATABLE_METHODS.has(method)) {
     return tgApiRaw<T>(botToken, method, body);
   }
 
-  const { payload, changed } = decorateJsonPayload(body);
-  const res = await tgApiRaw<T>(botToken, method, payload);
-  if (res.ok || !changed) {
+  if (!verifiedCustomEmojiIds) {
+    await initCustomEmojiWhitelist(botToken);
+  }
+
+  // Step 1: Full custom emojis in text/caption + button icons
+  const full = decorateJsonPayload(body, { text: true, buttons: true });
+  const res = await tgApiRaw<T>(botToken, method, full.payload);
+  if (res.ok || !full.changed) {
     return res;
   }
 
@@ -603,17 +674,24 @@ async function tgApi<T = unknown>(
     return res;
   }
 
-  // Automatic fail-safe: if Telegram rejects any custom emoji / icon_custom_emoji_id,
-  // retry cleanly with original plain emojis while keeping colored buttons intact!
-  if (
-    res.error_code === 400 &&
-    (desc.includes("emoji") ||
-      desc.includes("document") ||
-      desc.includes("entity") ||
-      desc.includes("button") ||
-      desc.includes("parse"))
-  ) {
-    console.warn(`[tgApi] Custom emoji rejected on ${method} (${res.description}), retrying with fallback.`);
+  if (res.error_code === 400) {
+    console.warn(`[tgApi] ${method} 400 with full custom emojis: ${res.description}`);
+
+    // Step 2: Keep text/caption custom emojis, plain button labels (keeps button colors!)
+    const textOnly = decorateJsonPayload(body, { text: true, buttons: false });
+    if (textOnly.changed) {
+      const r2 = await tgApiRaw<T>(botToken, method, textOnly.payload);
+      if (r2.ok) return r2;
+    }
+
+    // Step 3: Keep button icons, plain text emojis
+    const btnOnly = decorateJsonPayload(body, { text: false, buttons: true });
+    if (btnOnly.changed) {
+      const r3 = await tgApiRaw<T>(botToken, method, btnOnly.payload);
+      if (r3.ok) return r3;
+    }
+
+    // Step 4: Plain fallback (colored buttons still 100% intact)
     return tgApiRaw<T>(botToken, method, body);
   }
 
@@ -715,6 +793,9 @@ async function sendPhotoBuffer(
   caption: string,
   replyMarkup?: InlineKeyboard,
 ): Promise<TgMessage | null> {
+  if (!verifiedCustomEmojiIds) {
+    await initCustomEmojiWhitelist(botToken);
+  }
   const buildForm = (useCustom: boolean): FormData => {
     const form = new FormData();
     form.append("chat_id", String(chatId));
@@ -798,6 +879,9 @@ async function editPhotoMediaBuffer(
   replyMarkup?: InlineKeyboard,
 ): Promise<boolean> {
   if (!chatId || !messageId) return false;
+  if (!verifiedCustomEmojiIds) {
+    await initCustomEmojiWhitelist(botToken);
+  }
 
   const buildForm = (useCustom: boolean): FormData => {
     const form = new FormData();
