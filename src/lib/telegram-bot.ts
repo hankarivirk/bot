@@ -216,19 +216,183 @@ function isAdminUser(userId: string | number, cfg: BotConfig): boolean {
 }
 
 // ============================================================================
-// Formatting & Telegram Bot API 9.4+ Helpers (Colored Buttons + Copy + Articles)
+// Formatting & Telegram Bot API 9.4+ Helpers (Colored Buttons + Custom Premium Emojis)
 // ============================================================================
-type ButtonStyle = "primary" | "danger";
+type ButtonStyle = "primary" | "danger" | "success";
 
 type InlineButton = {
   text: string;
   style?: ButtonStyle;
+  icon_custom_emoji_id?: string;
   callback_data?: string;
   url?: string;
   copy_text?: { text: string };
 };
 
 type InlineKeyboard = { inline_keyboard: InlineButton[][] };
+
+// Curated Custom Premium Emoji IDs (AdaptiveStatus + tgiosicons + TgAndroidIcons)
+const CUSTOM_EMOJI_MAP: Record<string, string> = {
+  "💎": "5807465992363710697",
+  "⚡": "5936130851635990622",
+  "🛒": "5767111716219605573",
+  "🛍️": "5805553606635559688",
+  "🛍": "5805553606635559688",
+  "🔑": "5897488197650223178",
+  "👑": "6028530359875548369",
+  "✅": "5778287149724798198",
+  "❌": "5775981206319402773",
+  "➕": "5776113734525884592",
+  "🔄": "5875271289605722323",
+  "🔁": "5875271289605722323",
+  "💰": "6035221690773314447",
+  "💳": "6034847960515219908",
+  "💸": "5936111781981117900",
+  "🧾": "6030467682283818947",
+  "📋": "6030722571412967168",
+  "📄": "5877482652302315100",
+  "⏳": "5900130736408629854",
+  "⌛": "5900130736408629854",
+  "🕒": "5913334303395156190",
+  "⏱️": "5897961843836669947",
+  "⏱": "5897961843836669947",
+  "⚠️": "5935989710420709120",
+  "⚠": "5935989710420709120",
+  "🚨": "5778151822897566795",
+  "⛔": "5778335621491723621",
+  "🎉": "5316623368701623632",
+  "👋": "5316600120043649556",
+  "📲": "6030784887093464891",
+  "📱": "5771798621137670637",
+  "🍏": "5316901708352207829",
+  "📦": "5805232541825992107",
+  "🛡️": "5864128984798730231",
+  "🛡": "5864128984798730231",
+  "💬": "5890838600433536921",
+  "🏠": "5316653334688446735",
+  "📖": "5316990468146346495",
+  "🎬": "5883973610606956186",
+  "🧪": "5884479287171485878",
+  "✏️": "5877703202882723539",
+  "✏": "5877703202882723539",
+  "📌": "5873121512445187130",
+  "🔖": "5877502130446015789",
+  "🏷️": "6008163345885040772",
+  "🏷": "6008163345885040772",
+  "🔗": "5812150667812280629",
+  "👤": "5843506780931687947",
+  "👥": "5843908536467198016",
+  "📊": "5794085322400733645",
+  "📈": "5794241397217304511",
+  "📢": "5884106131822875141",
+  "⚙️": "5837069235034331827",
+  "⚙": "5837069235034331827",
+  "🔍": "5811925731785052842",
+  "🗑️": "5877332341331857066",
+  "🗑": "5877332341331857066",
+  "🚀": "6032994772321302903",
+  "🏆": "5807498882456122544",
+  "🌐": "6007817446398899087",
+  "📡": "5900108617327054997",
+  "🔌": "5882207221346625666",
+  "🗄️": "5764638872000533034",
+  "🗄": "5764638872000533034",
+  "📬": "5890838600433536921",
+  "🆔": "5987589013723158366",
+  "🗓️": "5913334303395156190",
+  "🗓": "5913334303395156190",
+};
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const SORTED_CUSTOM_EMOJI_KEYS = Object.keys(CUSTOM_EMOJI_MAP).sort((a, b) => b.length - a.length);
+const CUSTOM_EMOJI_REGEX = new RegExp(
+  SORTED_CUSTOM_EMOJI_KEYS.map(escapeRegExp).join("|"),
+  "g",
+);
+
+/**
+ * Wraps mapped emojis in `<tg-emoji emoji-id="...">emoji</tg-emoji>` for HTML messages/captions.
+ * Strictly skips HTML tags, `<code>...</code>`, `<pre>...</pre>`, and existing `<tg-emoji>` blocks.
+ */
+function decorateHtmlWithCustomEmojis(html: string): string {
+  if (!html) return html;
+  const parts = html.split(/(<tg-emoji\b[^>]*>[\s\S]*?<\/tg-emoji>|<pre\b[^>]*>[\s\S]*?<\/pre>|<code\b[^>]*>[\s\S]*?<\/code>|<[^>]+>)/gi);
+  return parts
+    .map((part) => {
+      if (!part || part.startsWith("<")) return part;
+      return part.replace(CUSTOM_EMOJI_REGEX, (match) => {
+        const id = CUSTOM_EMOJI_MAP[match];
+        return id ? `<tg-emoji emoji-id="${id}">${match}</tg-emoji>` : match;
+      });
+    })
+    .join("");
+}
+
+/**
+ * Strips `<tg-emoji ...>` wrappers back to standard fallback emojis (used only on auto-retry).
+ */
+function stripCustomEmojiTags(html: string): string {
+  return html.replace(/<tg-emoji\b[^>]*>([\s\S]*?)<\/tg-emoji>/gi, "$1");
+}
+
+/**
+ * Extracts a leading mapped emoji from a button label into Telegram Bot API 9.4+
+ * `icon_custom_emoji_id`, removing the duplicate plain emoji from the button text.
+ */
+function withButtonIcon(rawText: string): { text: string; icon_custom_emoji_id?: string } {
+  for (const key of SORTED_CUSTOM_EMOJI_KEYS) {
+    if (rawText.startsWith(key)) {
+      const rest = rawText.slice(key.length).replace(/^\s+/, "");
+      if (rest) {
+        const id = CUSTOM_EMOJI_MAP[key];
+        if (id) {
+          return { text: rest, icon_custom_emoji_id: id };
+        }
+      }
+      break;
+    }
+  }
+  return { text: rawText };
+}
+
+function decorateKeyboard(kb: InlineKeyboard): InlineKeyboard {
+  return {
+    inline_keyboard: kb.inline_keyboard.map((row) =>
+      row.map((btn) => {
+        if (btn.icon_custom_emoji_id) return btn;
+        const enhanced = withButtonIcon(btn.text);
+        if (!enhanced.icon_custom_emoji_id) return btn;
+        return {
+          ...btn,
+          text: enhanced.text,
+          icon_custom_emoji_id: enhanced.icon_custom_emoji_id,
+        };
+      }),
+    ),
+  };
+}
+
+function stripKeyboardIcons(kb: InlineKeyboard): InlineKeyboard {
+  return {
+    inline_keyboard: kb.inline_keyboard.map((row) =>
+      row.map((btn) => {
+        if (!btn.icon_custom_emoji_id) return btn;
+        const copy: InlineButton = { ...btn };
+        delete copy.icon_custom_emoji_id;
+        return copy;
+      }),
+    ),
+  };
+}
+
+const btnGreen = (text: string, callback_data: string): InlineButton => ({
+  text,
+  callback_data,
+  style: "success",
+});
 
 const btnBlue = (text: string, callback_data: string): InlineButton => ({
   text,
@@ -340,7 +504,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function tgApi<T = unknown>(
+async function tgApiRaw<T = unknown>(
   botToken: string,
   method: string,
   body?: Record<string, unknown> | FormData,
@@ -380,6 +544,80 @@ async function tgApi<T = unknown>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+function decorateJsonPayload(body: Record<string, unknown>): {
+  payload: Record<string, unknown>;
+  changed: boolean;
+} {
+  let changed = false;
+  const out: Record<string, unknown> = { ...body };
+  const isHtml = out["parse_mode"] === "HTML";
+
+  if (isHtml && typeof out["text"] === "string") {
+    const dec = decorateHtmlWithCustomEmojis(out["text"]);
+    if (dec !== out["text"]) {
+      out["text"] = dec;
+      changed = true;
+    }
+  }
+  if (isHtml && typeof out["caption"] === "string") {
+    const dec = decorateHtmlWithCustomEmojis(out["caption"]);
+    if (dec !== out["caption"]) {
+      out["caption"] = dec;
+      changed = true;
+    }
+  }
+  const rm = out["reply_markup"];
+  if (rm && typeof rm === "object" && Array.isArray((rm as InlineKeyboard).inline_keyboard)) {
+    out["reply_markup"] = decorateKeyboard(rm as InlineKeyboard);
+    changed = true;
+  }
+
+  return { payload: out, changed };
+}
+
+async function tgApi<T = unknown>(
+  botToken: string,
+  method: string,
+  body?: Record<string, unknown> | FormData,
+): Promise<{
+  ok: boolean;
+  result?: T;
+  description?: string;
+  error_code?: number;
+  parameters?: { retry_after?: number };
+}> {
+  if (!body || body instanceof FormData || method === "answerCallbackQuery") {
+    return tgApiRaw<T>(botToken, method, body);
+  }
+
+  const { payload, changed } = decorateJsonPayload(body);
+  const res = await tgApiRaw<T>(botToken, method, payload);
+  if (res.ok || !changed) {
+    return res;
+  }
+
+  const desc = (res.description ?? "").toLowerCase();
+  if (desc.includes("message is not modified")) {
+    return res;
+  }
+
+  // Automatic fail-safe: if Telegram rejects any custom emoji / icon_custom_emoji_id,
+  // retry cleanly with original plain emojis while keeping colored buttons intact!
+  if (
+    res.error_code === 400 &&
+    (desc.includes("emoji") ||
+      desc.includes("document") ||
+      desc.includes("entity") ||
+      desc.includes("button") ||
+      desc.includes("parse"))
+  ) {
+    console.warn(`[tgApi] Custom emoji rejected on ${method} (${res.description}), retrying with fallback.`);
+    return tgApiRaw<T>(botToken, method, body);
+  }
+
+  return res;
 }
 
 async function getBotUsername(botToken: string): Promise<string> {
@@ -477,20 +715,32 @@ async function sendPhotoBuffer(
   caption: string,
   replyMarkup?: InlineKeyboard,
 ): Promise<TgMessage | null> {
-  const form = new FormData();
-  form.append("chat_id", String(chatId));
-  form.append("caption", caption);
-  form.append("parse_mode", "HTML");
-  if (replyMarkup) {
-    form.append("reply_markup", JSON.stringify(replyMarkup));
+  const buildForm = (useCustom: boolean): FormData => {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    form.append("caption", useCustom ? decorateHtmlWithCustomEmojis(caption) : stripCustomEmojiTags(caption));
+    form.append("parse_mode", "HTML");
+    if (replyMarkup) {
+      const kb = useCustom ? decorateKeyboard(replyMarkup) : stripKeyboardIcons(replyMarkup);
+      form.append("reply_markup", JSON.stringify(kb));
+    }
+    const ab = pngBytes.buffer.slice(
+      pngBytes.byteOffset,
+      pngBytes.byteOffset + pngBytes.byteLength,
+    ) as ArrayBuffer;
+    form.append("photo", new Blob([ab], { type: "image/png" }), filename);
+    return form;
+  };
+
+  const res = await tgApi<TgMessage>(botToken, "sendPhoto", buildForm(true));
+  if (res.ok) return res.result ?? null;
+
+  if (res.error_code === 400) {
+    console.warn(`[sendPhoto] Retrying without custom emojis (${res.description ?? "400"})`);
+    const retry = await tgApi<TgMessage>(botToken, "sendPhoto", buildForm(false));
+    return retry.ok ? (retry.result ?? null) : null;
   }
-  const ab = pngBytes.buffer.slice(
-    pngBytes.byteOffset,
-    pngBytes.byteOffset + pngBytes.byteLength,
-  ) as ArrayBuffer;
-  form.append("photo", new Blob([ab], { type: "image/png" }), filename);
-  const res = await tgApi<TgMessage>(botToken, "sendPhoto", form);
-  return res.ok ? (res.result ?? null) : null;
+  return null;
 }
 
 const __botDir = path.dirname(fileURLToPath(import.meta.url));
@@ -548,28 +798,40 @@ async function editPhotoMediaBuffer(
   replyMarkup?: InlineKeyboard,
 ): Promise<boolean> {
   if (!chatId || !messageId) return false;
-  const form = new FormData();
-  form.append("chat_id", String(chatId));
-  form.append("message_id", String(Number(messageId)));
-  form.append(
-    "media",
-    JSON.stringify({
-      type: "photo",
-      media: "attach://banner",
-      caption,
-      parse_mode: "HTML",
-    }),
-  );
-  if (replyMarkup) {
-    form.append("reply_markup", JSON.stringify(replyMarkup));
+
+  const buildForm = (useCustom: boolean): FormData => {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    form.append("message_id", String(Number(messageId)));
+    form.append(
+      "media",
+      JSON.stringify({
+        type: "photo",
+        media: "attach://banner",
+        caption: useCustom ? decorateHtmlWithCustomEmojis(caption) : stripCustomEmojiTags(caption),
+        parse_mode: "HTML",
+      }),
+    );
+    if (replyMarkup) {
+      const kb = useCustom ? decorateKeyboard(replyMarkup) : stripKeyboardIcons(replyMarkup);
+      form.append("reply_markup", JSON.stringify(kb));
+    }
+    const ab = pngBytes.buffer.slice(
+      pngBytes.byteOffset,
+      pngBytes.byteOffset + pngBytes.byteLength,
+    ) as ArrayBuffer;
+    form.append("banner", new Blob([ab], { type: "image/png" }), filename);
+    return form;
+  };
+
+  const res = await tgApi(botToken, "editMessageMedia", buildForm(true));
+  if (res.ok) return true;
+
+  if (res.error_code === 400 && !(res.description ?? "").toLowerCase().includes("message is not modified")) {
+    const retry = await tgApi(botToken, "editMessageMedia", buildForm(false));
+    return retry.ok;
   }
-  const ab = pngBytes.buffer.slice(
-    pngBytes.byteOffset,
-    pngBytes.byteOffset + pngBytes.byteLength,
-  ) as ArrayBuffer;
-  form.append("banner", new Blob([ab], { type: "image/png" }), filename);
-  const res = await tgApi(botToken, "editMessageMedia", form);
-  return res.ok;
+  return false;
 }
 
 async function swapQrMessageWithStatusBanner(
@@ -611,13 +873,23 @@ async function sendDocumentText(
   filename: string,
   caption: string,
 ): Promise<TgMessage | null> {
-  const form = new FormData();
-  form.append("chat_id", String(chatId));
-  form.append("caption", caption);
-  form.append("parse_mode", "HTML");
-  form.append("document", new Blob([content], { type: "text/plain;charset=utf-8" }), filename);
-  const res = await tgApi<TgMessage>(botToken, "sendDocument", form);
-  return res.ok ? (res.result ?? null) : null;
+  const buildForm = (useCustom: boolean): FormData => {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    form.append("caption", useCustom ? decorateHtmlWithCustomEmojis(caption) : stripCustomEmojiTags(caption));
+    form.append("parse_mode", "HTML");
+    form.append("document", new Blob([content], { type: "text/plain;charset=utf-8" }), filename);
+    return form;
+  };
+
+  const res = await tgApi<TgMessage>(botToken, "sendDocument", buildForm(true));
+  if (res.ok) return res.result ?? null;
+
+  if (res.error_code === 400) {
+    const retry = await tgApi<TgMessage>(botToken, "sendDocument", buildForm(false));
+    return retry.ok ? (retry.result ?? null) : null;
+  }
+  return null;
 }
 
 // ============================================================================
@@ -1221,7 +1493,7 @@ async function generateDirectNeonKeys(
 // ============================================================================
 function mainMenuKb(userId: number | string, cfg: BotConfig, supportUrl: string): InlineKeyboard {
   const rows: InlineButton[][] = [
-    [btnBlue(`🛒 Buy Keys`, "menu:buy")],
+    [btnGreen(`🛒 Buy Keys`, "menu:buy")],
     [btnNeutral("🔑 My Orders", "menu:orders"), btnNeutral("📖 Guide & FAQ", "menu:guide")],
   ];
 
@@ -1268,8 +1540,8 @@ function buyChoiceUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
 
   const kb: InlineKeyboard = {
     inline_keyboard: [
-      [btnBlue(`⚡ Single Key — ${fmtInr(cfg.singlePrice)}`, "buy:1")],
-      [btnBlue(`💎 Bulk Keys — ${fmtInr(cfg.bulkPrice)}/key`, "menu:bulk")],
+      [btnGreen(`⚡ Single Key — ${fmtInr(cfg.singlePrice)}`, "buy:1")],
+      [btnGreen(`💎 Bulk Keys — ${fmtInr(cfg.bulkPrice)}/key`, "menu:bulk")],
       [btnRed("❌ Back", "menu:home")],
     ],
   };
@@ -1294,7 +1566,7 @@ function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
   let row: InlineButton[] = [];
   for (const qty of BULK_PRESETS) {
     if (qty < cfg.bulkMin || qty > cfg.bulkMax) continue;
-    row.push(btnBlue(`📦 ${qty} Keys · ${fmtInr(qty * cfg.bulkPrice)}`, `buy:${qty}`));
+    row.push(btnGreen(`📦 ${qty} Keys · ${fmtInr(qty * cfg.bulkPrice)}`, `buy:${qty}`));
     if (row.length === 2) {
       rows.push(row);
       row = [];
@@ -1302,7 +1574,7 @@ function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
   }
   if (row.length > 0) rows.push(row);
 
-  rows.push([btnBlue("✏️ Enter Custom Quantity", "menu:bulk_custom")]);
+  rows.push([btnGreen("✏️ Enter Custom Quantity", "menu:bulk_custom")]);
   rows.push([btnRed("❌ Back", "menu:buy")]);
   return { text, kb: { inline_keyboard: rows } };
 }
@@ -1319,7 +1591,7 @@ function guideArticleUi(cfg: BotConfig, supportUrl: string): { text: string; kb:
     `</blockquote>`;
 
   const rows: InlineButton[][] = [
-    [btnBlue("🛒 Buy Keys Now", "menu:buy")],
+    [btnGreen("🛒 Buy Keys Now", "menu:buy")],
     [btnNeutral("🎬 How to Buy Video", "menu:vid_buy")],
   ];
   if (supportUrl) {
@@ -1731,7 +2003,7 @@ async function deliverOrder(
     const singleKb: InlineKeyboard = {
       inline_keyboard: [
         [btnCopyBlue("📋 Copy Access Key", singleKey)],
-        [btnBlue("🛒 Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
+        [btnGreen("🛒 Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
       ],
     };
 
@@ -1770,7 +2042,7 @@ async function deliverOrder(
     const bulkKb: InlineKeyboard = {
       inline_keyboard: [
         [btnBlue(`📄 Download ${qty} Keys (.txt)`, `dl:${orderId}`)],
-        [btnBlue("🛒 Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
+        [btnGreen("🛒 Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
       ],
     };
 
@@ -2972,7 +3244,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           chatId,
           "how_to_buy",
           `🎬 <b>How to Buy &amp; Unlock</b>\nWatch this quick guide to get started.`,
-          { inline_keyboard: [[btnBlue("🛒 Buy Keys Now", "menu:buy")]] },
+          { inline_keyboard: [[btnGreen("🛒 Buy Keys Now", "menu:buy")]] },
         );
         if (!sent) {
           await sendText(cfg.botToken, chatId, "⚠️ How to Buy video is currently unavailable.");
@@ -3015,7 +3287,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
             `🔑 <b>My Orders</b>\n\nNo orders yet. Tap <b>Buy Keys</b> to get started.`,
             {
               inline_keyboard: [
-                [btnBlue("🛒 Buy Keys", "menu:buy")],
+                [btnGreen("🛒 Buy Keys", "menu:buy")],
                 [btnRed("❌ Back", "menu:home")],
               ],
             },
