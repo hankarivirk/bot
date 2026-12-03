@@ -30,7 +30,13 @@ let cachedBotUsername = "";
 
 export type BotConfig = {
   botToken: string;
+  ownerIds: Set<string>;
+  sudoIds: Set<string>;
   adminIds: Set<string>;
+  logsGroupId: string;
+  logsGroupTitle: string;
+  logsTopicId: number | null;
+  logsAlsoDm: boolean;
   paytmMid: string;
   paytmUpi: string;
   paytmPayeeName: string;
@@ -131,7 +137,13 @@ export function getBotConfig(): BotConfig {
 
   return {
     botToken: (process.env["BOT_TOKEN"] ?? "").trim(),
-    adminIds,
+    ownerIds: new Set(adminIds),
+    sudoIds: new Set<string>(),
+    adminIds: new Set(adminIds),
+    logsGroupId: "",
+    logsGroupTitle: "",
+    logsTopicId: null,
+    logsAlsoDm: false,
     paytmMid: (process.env["PAYTM_MID"] ?? "").trim(),
     paytmUpi: (process.env["PAYTM_UPI"] ?? "").trim(),
     paytmPayeeName: (process.env["PAYTM_PAYEE_NAME"] ?? "Paytm").trim() || "Paytm",
@@ -184,6 +196,30 @@ function parseLivePrice(raw: string | null | undefined, fallback: number): numbe
   return Number.isFinite(n) && n >= 1 && n <= 100000 ? Math.round(n) : fallback;
 }
 
+function parseSudoIds(raw: string | null | undefined): Set<string> {
+  const out = new Set<string>();
+  if (!raw) return out;
+  const trimmed = raw.trim();
+  if (!trimmed) return out;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        const s = String(item ?? "").trim();
+        if (/^\d+$/.test(s)) out.add(s);
+      }
+      return out;
+    }
+  } catch {
+    // Fallback to comma-separated list
+  }
+  for (const part of trimmed.split(/[\s,]+/)) {
+    const s = part.trim();
+    if (/^\d+$/.test(s)) out.add(s);
+  }
+  return out;
+}
+
 export async function getEffectiveBotConfig(
   sql: NeonQueryFunction<false, false>,
 ): Promise<BotConfig> {
@@ -191,21 +227,101 @@ export async function getEffectiveBotConfig(
   try {
     const rows = (await sql`
       SELECT key, value FROM public.app_settings
-      WHERE key IN ('single_price', 'bulk_price')
+      WHERE key IN (
+        'single_price',
+        'bulk_price',
+        'bot_logs_group_id',
+        'bot_logs_group_title',
+        'bot_logs_topic_id',
+        'bot_logs_also_dm',
+        'bot_sudo_ids'
+      )
     `) as Pick<AppSettingRow, "key" | "value">[];
     let singlePrice = base.singlePrice;
     let bulkPrice = base.bulkPrice;
+    let logsGroupId = "";
+    let logsGroupTitle = "";
+    let logsTopicId: number | null = null;
+    let logsAlsoDm = false;
+    let sudoIds = new Set<string>();
+
     for (const row of rows) {
-      if (row.key === "single_price" && row.value) {
-        singlePrice = parseLivePrice(row.value, singlePrice);
-      } else if (row.key === "bulk_price" && row.value) {
-        bulkPrice = parseLivePrice(row.value, bulkPrice);
+      const val = (row.value ?? "").trim();
+      if (row.key === "single_price" && val) {
+        singlePrice = parseLivePrice(val, singlePrice);
+      } else if (row.key === "bulk_price" && val) {
+        bulkPrice = parseLivePrice(val, bulkPrice);
+      } else if (row.key === "bot_logs_group_id" && /^-\d+$/.test(val)) {
+        logsGroupId = val;
+      } else if (row.key === "bot_logs_group_title" && val) {
+        logsGroupTitle = val.slice(0, 120);
+      } else if (row.key === "bot_logs_topic_id" && /^\d+$/.test(val)) {
+        const tid = Number(val);
+        logsTopicId = Number.isFinite(tid) && tid > 0 ? tid : null;
+      } else if (row.key === "bot_logs_also_dm") {
+        logsAlsoDm = val === "1" || val.toLowerCase() === "true";
+      } else if (row.key === "bot_sudo_ids" && val) {
+        sudoIds = parseSudoIds(val);
       }
     }
-    return { ...base, singlePrice, bulkPrice };
+
+    const adminIds = new Set<string>([...base.ownerIds, ...sudoIds]);
+    return {
+      ...base,
+      sudoIds,
+      adminIds,
+      logsGroupId,
+      logsGroupTitle,
+      logsTopicId,
+      logsAlsoDm,
+      singlePrice,
+      bulkPrice,
+    };
   } catch {
     return base;
   }
+}
+
+async function saveAppSetting(
+  sql: NeonQueryFunction<false, false>,
+  key: string,
+  value: string,
+): Promise<void> {
+  await sql`
+    INSERT INTO public.app_settings (key, value, updated_at)
+    VALUES (${key}, ${value}, now())
+    ON CONFLICT (key)
+    DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+  `;
+}
+
+async function saveLogsGroupConfig(
+  sql: NeonQueryFunction<false, false>,
+  chatId: string,
+  title: string,
+  topicId: number | null,
+): Promise<void> {
+  await Promise.all([
+    saveAppSetting(sql, "bot_logs_group_id", chatId.trim()),
+    saveAppSetting(sql, "bot_logs_group_title", (title || "Logs Group").trim().slice(0, 120)),
+    saveAppSetting(sql, "bot_logs_topic_id", topicId && topicId > 0 ? String(topicId) : ""),
+  ]);
+}
+
+async function clearLogsGroupConfig(sql: NeonQueryFunction<false, false>): Promise<void> {
+  await Promise.all([
+    saveAppSetting(sql, "bot_logs_group_id", ""),
+    saveAppSetting(sql, "bot_logs_group_title", ""),
+    saveAppSetting(sql, "bot_logs_topic_id", ""),
+  ]);
+}
+
+async function saveSudoIds(
+  sql: NeonQueryFunction<false, false>,
+  sudoIds: Set<string>,
+): Promise<void> {
+  const arr = Array.from(sudoIds).filter((id) => /^\d+$/.test(id));
+  await saveAppSetting(sql, "bot_sudo_ids", JSON.stringify(arr));
 }
 
 export async function getWebhookSecretToken(): Promise<string> {
@@ -215,6 +331,10 @@ export async function getWebhookSecretToken(): Promise<string> {
   const salt = (process.env["ACCESS_SESSION_SECRET"] ?? "zimbola-webhook").trim();
   const hash = await sha256Hex(`tg-webhook:v1:${cfg.botToken}:${salt}`);
   return hash.slice(0, 48);
+}
+
+function isOwnerUser(userId: string | number, cfg: BotConfig): boolean {
+  return cfg.ownerIds.has(String(userId));
 }
 
 function isAdminUser(userId: string | number, cfg: BotConfig): boolean {
@@ -281,7 +401,14 @@ type TgUser = {
 type TgMessage = {
   message_id: number;
   from?: TgUser;
-  chat: { id: number; type: string };
+  chat: { id: number; type: string; title?: string };
+  message_thread_id?: number;
+  forward_from_chat?: { id: number; type: string; title?: string };
+  forward_origin?: {
+    type: string;
+    chat?: { id: number; type: string; title?: string };
+    sender_chat?: { id: number; type: string; title?: string };
+  };
   text?: string;
   caption?: string;
   video?: {
@@ -413,6 +540,7 @@ async function sendText(
   text: string,
   replyMarkup?: InlineKeyboard,
   messageEffectId?: string,
+  messageThreadId?: number | null,
 ): Promise<TgMessage | null> {
   const payload: Record<string, unknown> = {
     chat_id: chatId,
@@ -421,17 +549,68 @@ async function sendText(
     link_preview_options: { is_disabled: true },
     ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     ...(messageEffectId ? { message_effect_id: messageEffectId } : {}),
+    ...(messageThreadId && messageThreadId > 0 ? { message_thread_id: messageThreadId } : {}),
   };
   const res = await tgApi<TgMessage>(botToken, "sendMessage", payload);
   if (res.ok) return res.result ?? null;
 
-  // Fail-safe: if Telegram rejects message_effect_id in any edge case, retry cleanly without it
-  if (messageEffectId) {
+  // Fail-safe: retry cleanly without message_effect_id or deleted topic thread ID if rejected
+  if (messageEffectId || (messageThreadId && messageThreadId > 0)) {
     delete payload["message_effect_id"];
+    delete payload["message_thread_id"];
     const retry = await tgApi<TgMessage>(botToken, "sendMessage", payload);
     return retry.ok ? (retry.result ?? null) : null;
   }
   return null;
+}
+
+/**
+ * Routes owner/sudo alerts (Payment Success, Underpayment, Key Gen Failures) to the
+ * DB-configured Logs Group (set in /admin -> Logs & Sudo Settings or via /setlog in group).
+ * Automatically falls back to Owner/Sudo DMs if Logs Group is unset or unreachable.
+ */
+async function sendAdminAlert(
+  cfg: BotConfig,
+  text: string,
+  opts?: {
+    dmKb?: InlineKeyboard;
+    groupKb?: InlineKeyboard;
+  },
+): Promise<{ deliveredToGroup: boolean }> {
+  let deliveredToGroup = false;
+
+  if (cfg.logsGroupId) {
+    const sent = await sendText(
+      cfg.botToken,
+      cfg.logsGroupId,
+      text,
+      opts?.groupKb,
+      undefined,
+      cfg.logsTopicId,
+    );
+    if (sent) {
+      deliveredToGroup = true;
+    } else {
+      console.warn(
+        `[logs-group] Failed to send alert to ${cfg.logsGroupId} (topic=${cfg.logsTopicId ?? "none"}); falling back to Owner/Sudo DMs.`,
+      );
+    }
+  }
+
+  // Send to Owner & Sudo DMs only if Logs Group is not set, failed to deliver, or "Group + DMs" mode is enabled
+  if (!deliveredToGroup || cfg.logsAlsoDm) {
+    const dmText =
+      cfg.logsGroupId && !deliveredToGroup
+        ? `${text}
+
+<i>⚠️ Logs Group (<code>${esc(cfg.logsGroupId)}</code>) unreachable — make sure bot is still in the group with Send Messages permission.</i>`
+        : text;
+    for (const adminId of cfg.adminIds) {
+      await sendText(cfg.botToken, adminId, dmText, opts?.dmKb);
+    }
+  }
+
+  return { deliveredToGroup };
 }
 
 async function editOrSend(
@@ -1410,7 +1589,8 @@ async function adminHomeUi(
       [btnBlue("📊 Detailed Stats", "adm:stats"), btnBlue("📢 Broadcast", "adm:bc")],
       [btnBlue("🔗 Seller Links & Team", "adm:links"), btnBlue("🧾 Orders", "adm:orders:all")],
       [btnBlue("💳 Update Prices", "adm:pricing"), btnBlue("▶️ Tutorial Videos", "adm:videos")],
-      [btnNeutral("⚙️ System Health", "adm:health"), btnNeutral("🔄 Refresh", "adm:home")],
+      [btnBlue("📣 Logs & Sudo", "adm:settings"), btnNeutral("⚙️ System Health", "adm:health")],
+      [btnNeutral("🔄 Refresh", "adm:home")],
       [btnRed("❌ Back to Store Menu", "menu:home")],
     ],
   };
@@ -1442,6 +1622,11 @@ function parseStartArg(rawArg: string, cfg: BotConfig): { refCode: string | null
   if (mRefBulk?.[1] && mRefBulk[2]) {
     const qty = Math.max(cfg.bulkMin, Math.min(cfg.bulkMax, Number(mRefBulk[2])));
     return { refCode: mRefBulk[1].toUpperCase(), intent: `bulk_${qty}` };
+  }
+
+  const mAdmOrd = /^adm_ord_([a-z0-9_-]+)$/i.exec(arg);
+  if (mAdmOrd?.[1]) {
+    return { refCode: null, intent: `adm_ord_${mAdmOrd[1]}` };
   }
 
   const mRef = /^ref_([a-z0-9]+)$/i.exec(arg);
@@ -1896,21 +2081,30 @@ async function deliverOrder(
         `🧾 Order: <code>${orderId}</code>\n` +
         `⚠️ Temporary key generation issue. Admin has been notified and will deliver your key shortly.`,
     );
-    for (const adminId of cfg.adminIds) {
-      await sendText(
-        cfg.botToken,
-        adminId,
-        `🚨 <b>KEY GENERATION FAILED (PAID ORDER)</b>\n` +
-          `━━━━━━━━━━━━━━━━━━━━\n` +
-          `🧾 Order: <code>${orderId}</code>\n` +
-          `👤 Buyer: <code>${userId}</code> (${esc(buyerTag)})\n` +
-          `💳 Paid: <b>${fmtInr(amount)}</b>\n` +
-          `❌ Error: <code>${esc(errMsg)}</code>`,
-        {
-          inline_keyboard: [[btnBlue("🔁 Retry Key Delivery", `adm:retry:${orderId}`)]],
-        },
-      );
-    }
+    const botUser = await getBotUsername(cfg.botToken);
+    const failAlertText =
+      `🚨 <b>KEY GENERATION FAILED (PAID ORDER)</b>\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `<blockquote>` +
+      `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
+      `👤 <b>Buyer:</b> <code>${userId}</code> (${esc(buyerTag)})\n` +
+      `💳 <b>Paid:</b> <b>${paidDisplay}</b>\n` +
+      `❌ <b>Error:</b> <code>${esc(errMsg)}</code>` +
+      `</blockquote>`;
+    await sendAdminAlert(cfg, failAlertText, {
+      dmKb: {
+        inline_keyboard: [[btnBlue("🔁 Retry Key Delivery", `adm:retry:${orderId}`)]],
+      },
+      ...(botUser
+        ? {
+            groupKb: {
+              inline_keyboard: [
+                [btnUrl("🔁 Inspect / Retry in Bot DM", `https://t.me/${botUser}?start=adm_ord_${orderId}`, "primary")],
+              ],
+            },
+          }
+        : {}),
+    });
     return false;
   }
 
@@ -2011,22 +2205,18 @@ async function deliverOrder(
   const sellerLine = sellerName
     ? `\n🔗 <b>Seller Link:</b> ${esc(sellerName)} (<code>${esc(order.ref_code)}</code>)`
     : "";
-  for (const adminId of cfg.adminIds) {
-    await sendText(
-      cfg.botToken,
-      adminId,
-      `💵 <b>NEW SALE COMPLETED</b> <i>(${esc(verifiedBy)})</i>\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `<blockquote>` +
-        `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
-        `👤 <b>Buyer:</b> <code>${userId}</code> (${esc(buyerTag)})\n` +
-        `📦 <b>Type:</b> ${qty > 1 ? "Bulk" : "Single"} (${qty} key${qty > 1 ? "s" : ""})\n` +
-        `💳 <b>Amount:</b> <b>${paidDisplay}</b>\n` +
-        `🏷️ <b>Txn ID:</b> <code>${esc(txnId || "Manual")}</code>` +
-        `${sellerLine}` +
-        `</blockquote>`,
-    );
-  }
+  const saleAlertText =
+    `💵 <b>NEW SALE COMPLETED</b> <i>(${esc(verifiedBy)})</i>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `<blockquote>` +
+    `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
+    `👤 <b>Buyer:</b> <code>${userId}</code> (${esc(buyerTag)})\n` +
+    `📦 <b>Type:</b> ${qty > 1 ? "Bulk" : "Single"} (${qty} key${qty > 1 ? "s" : ""})\n` +
+    `💳 <b>Amount:</b> <b>${paidDisplay}</b>\n` +
+    `🏷️ <b>Txn ID:</b> <code>${esc(txnId || "Manual")}</code>` +
+    `${sellerLine}` +
+    `</blockquote>`;
+  await sendAdminAlert(cfg, saleAlertText);
 
   return true;
 }
@@ -2091,20 +2281,28 @@ async function notifyUnderpaidOnce(
     userKb,
   );
 
-  for (const adminId of cfg.adminIds) {
-    await sendText(
-      cfg.botToken,
-      adminId,
-      `⚠️ <b>UNDERPAID PAYTM ORDER (NO KEY ISSUED)</b>\n\n` +
-        `<blockquote>` +
-        `🧾 <b>Order:</b> <code>${order.order_id}</code>\n` +
-        `👤 <b>Buyer:</b> <code>${order.user_id}</code> (${order.username ? `@${esc(order.username)}` : "No username"})\n` +
-        `💳 <b>Expected:</b> ${fmtInr(expected)} · <b>Paid:</b> ${fmtInr(paidAmount)}\n` +
-        `🏷️ <b>UTR:</b> <code>${esc(txnId || "—")}</code>` +
-        `</blockquote>`,
-      { inline_keyboard: [[btnBlue("🔍 Inspect Order", `adm:ord:${order.order_id}`)]] },
-    );
-  }
+  const botUser = await getBotUsername(cfg.botToken);
+  const underpaidAlertText =
+    `⚠️ <b>UNDERPAID PAYTM ORDER (NO KEY ISSUED)</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `<blockquote>` +
+    `🧾 <b>Order:</b> <code>${order.order_id}</code>\n` +
+    `👤 <b>Buyer:</b> <code>${order.user_id}</code> (${order.username ? `@${esc(order.username)}` : "No username"})\n` +
+    `💳 <b>Expected:</b> ${fmtInr(expected)} · <b>Paid:</b> ${fmtInr(paidAmount)}\n` +
+    `🏷️ <b>UTR:</b> <code>${esc(txnId || "—")}</code>` +
+    `</blockquote>`;
+  await sendAdminAlert(cfg, underpaidAlertText, {
+    dmKb: { inline_keyboard: [[btnBlue("🔍 Inspect Order", `adm:ord:${order.order_id}`)]] },
+    ...(botUser
+      ? {
+          groupKb: {
+            inline_keyboard: [
+              [btnUrl("🔍 Inspect Order in Bot DM", `https://t.me/${botUser}?start=adm_ord_${order.order_id}`, "primary")],
+            ],
+          },
+        }
+      : {}),
+  });
 }
 
 async function checkSingleOrder(
@@ -3005,6 +3203,8 @@ async function handleAdminCallback(
         `🔗 <b>Check API:</b> <code>${esc(cfg.paytmCheckApi)}</code>\n` +
         `⏳ <b>QR Expiry:</b> ${cfg.orderTimeoutMin}m · <b>Auto-Poll:</b> every ${cfg.pollIntervalSec}s\n` +
         `🛡️ <b>Anti-Spam:</b> 1 Active QR · ${cfg.orderCooldownSec}s QR CD · ${cfg.checkCooldownSec}s Check CD\n` +
+        `📣 <b>Logs Group:</b> ${cfg.logsGroupId ? `${esc(cfg.logsGroupTitle || "Set")} (<code>${esc(cfg.logsGroupId)}</code>${cfg.logsTopicId ? ` · Topic ${cfg.logsTopicId}` : ""})` : "Not Set (Owner/Sudo DMs)"}\n` +
+        `👮 <b>Admins:</b> ${cfg.ownerIds.size} Owner · ${cfg.sudoIds.size} Sudo\n` +
         `⚡ <b>Single Price:</b> ${fmtInr(cfg.singlePrice)}\n` +
         `💎 <b>Bulk Price:</b> ${fmtInr(cfg.bulkPrice)} (Min ${cfg.bulkMin} · Max ${cfg.bulkMax})\n` +
         `🛡️ <b>Key Validity:</b> ${cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} days`}` +
@@ -3148,6 +3348,298 @@ async function handleAdminCallback(
     }
     return;
   }
+
+  if (section === "settings") {
+    const liveCfg = await getEffectiveBotConfig(sql);
+    await renderLogsAndSudoSettings(cfg.botToken, chatId, msgId, userId, liveCfg);
+    return;
+  }
+
+  if (section === "set_logs") {
+    await setBotUserState(sql, userId, "admin_set_logs_group", null);
+    await editOrSend(
+      cfg.botToken,
+      chatId,
+      msgId,
+      `📣 <b>SET PAYMENT LOGS GROUP</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n\n` +
+        `<blockquote>` +
+        `<b>Option 1 (Fastest — Recommended):</b>\n` +
+        `1. Add this bot to your Logs Group (give Send Messages permission / Admin).\n` +
+        `2. Type <code>/setlog</code> directly inside that group (or inside a specific Forum Topic!).\n\n` +
+        `<b>Option 2 (Paste Chat ID Here):</b>\n` +
+        `Send the group Chat ID right here:\n` +
+        `• Normal group/supergroup: <code>-1001234567890</code>\n` +
+        `• Specific Forum Topic: <code>-1001234567890/12</code>\n` +
+        `• Or forward any message from that group/channel here.` +
+        `</blockquote>`,
+      { inline_keyboard: [[btnRed("❌ Cancel", "adm:settings")]] },
+    );
+    return;
+  }
+
+  if (section === "toggle_logs_dm") {
+    const liveCfg = await getEffectiveBotConfig(sql);
+    const nextVal = !liveCfg.logsAlsoDm;
+    await saveAppSetting(sql, "bot_logs_also_dm", nextVal ? "true" : "false");
+    const updatedCfg = await getEffectiveBotConfig(sql);
+    await renderLogsAndSudoSettings(cfg.botToken, chatId, msgId, userId, updatedCfg);
+    return;
+  }
+
+  if (section === "clear_logs") {
+    await clearLogsGroupConfig(sql);
+    const updatedCfg = await getEffectiveBotConfig(sql);
+    await renderLogsAndSudoSettings(cfg.botToken, chatId, msgId, userId, updatedCfg);
+    return;
+  }
+
+  if (section === "test_logs") {
+    const liveCfg = await getEffectiveBotConfig(sql);
+    if (!liveCfg.logsGroupId) {
+      await editOrSend(
+        cfg.botToken,
+        chatId,
+        msgId,
+        "⚠️ No Logs Group is configured yet. Tap <b>📣 Set Logs Group</b> or send <code>/setlog</code> inside your group.",
+        { inline_keyboard: [[btnRed("❌ Back to Settings", "adm:settings")]] },
+      );
+      return;
+    }
+    const testSent = await sendText(
+      cfg.botToken,
+      liveCfg.logsGroupId,
+      `✅ <b>LOGS GROUP CONNECTED</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `<blockquote>` +
+        `📣 Payment success, underpayment, and critical alerts will arrive here automatically.\n` +
+        `👤 <b>Tested by:</b> <code>${userId}</code>` +
+        `</blockquote>`,
+      undefined,
+      undefined,
+      liveCfg.logsTopicId,
+    );
+    await editOrSend(
+      cfg.botToken,
+      chatId,
+      msgId,
+      testSent
+        ? `✅ <b>Test Log Sent Successfully!</b>\n\nCheck <b>${esc(liveCfg.logsGroupTitle || liveCfg.logsGroupId)}</b> to confirm.`
+        : `❌ <b>Failed to Send to Logs Group</b>\n\n` +
+            `<blockquote>Could not deliver to <code>${esc(liveCfg.logsGroupId)}</code>. Make sure the bot is still in the group and has <b>Send Messages</b> permission (or re-run <code>/setlog</code> inside the group).</blockquote>`,
+      { inline_keyboard: [[btnRed("❌ Back to Settings", "adm:settings")]] },
+    );
+    return;
+  }
+
+  if (section === "sudo") {
+    const liveCfg = await getEffectiveBotConfig(sql);
+    await renderSudoManager(cfg.botToken, chatId, msgId, userId, liveCfg);
+    return;
+  }
+
+  if (section === "sudo_add") {
+    if (!isOwnerUser(userId, cfg)) {
+      await editOrSend(cfg.botToken, chatId, msgId, "⛔ Only the bot Owner can add Sudo admins.", {
+        inline_keyboard: [[btnRed("❌ Back", "adm:sudo")]],
+      });
+      return;
+    }
+    await setBotUserState(sql, userId, "admin_sudo_add", null);
+    await editOrSend(
+      cfg.botToken,
+      chatId,
+      msgId,
+      `➕ <b>ADD SUDO ADMIN</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n\n` +
+        `<blockquote>Send the numeric Telegram <b>User ID</b> of the person you want to grant Sudo access (e.g. <code>6831941531</code>).\n\n` +
+        `Sudo admins can open <code>/admin</code>, inspect orders, and set the Logs Group.</blockquote>`,
+      { inline_keyboard: [[btnRed("❌ Cancel", "adm:sudo")]] },
+    );
+    return;
+  }
+
+  if (section === "sudo_del" && parts[2]) {
+    if (!isOwnerUser(userId, cfg)) {
+      await editOrSend(cfg.botToken, chatId, msgId, "⛔ Only the bot Owner can remove Sudo admins.", {
+        inline_keyboard: [[btnRed("❌ Back", "adm:sudo")]],
+      });
+      return;
+    }
+    const targetId = parts[2].trim();
+    const liveCfg = await getEffectiveBotConfig(sql);
+    liveCfg.sudoIds.delete(targetId);
+    await saveSudoIds(sql, liveCfg.sudoIds);
+    const updatedCfg = await getEffectiveBotConfig(sql);
+    await renderSudoManager(cfg.botToken, chatId, msgId, userId, updatedCfg);
+    return;
+  }
+}
+
+async function renderLogsAndSudoSettings(
+  botToken: string,
+  chatId: number | string,
+  msgId: number | undefined,
+  viewerUserId: number | string,
+  cfg: BotConfig,
+): Promise<void> {
+  const groupStatus = cfg.logsGroupId
+    ? `✅ <b>${esc(cfg.logsGroupTitle || "Configured Group")}</b>\n` +
+      `🆔 <b>Chat ID:</b> <code>${esc(cfg.logsGroupId)}</code>` +
+      (cfg.logsTopicId ? ` · <b>Topic:</b> <code>${cfg.logsTopicId}</code>` : "")
+    : `⏳ <b>Not Set</b> <i>(Alerts currently go to Owner/Sudo DMs)</i>`;
+
+  const modeLabel = cfg.logsGroupId
+    ? cfg.logsAlsoDm
+      ? "Logs Group + Owner/Sudo DMs"
+      : "Logs Group Only (Clean DMs)"
+    : "Owner/Sudo DMs (Fallback)";
+
+  const ownerList = Array.from(cfg.ownerIds).map((id) => `<code>${id}</code>`).join(", ") || "—";
+  const sudoList =
+    cfg.sudoIds.size > 0
+      ? Array.from(cfg.sudoIds).map((id) => `<code>${id}</code>`).join(", ")
+      : "None";
+
+  const kbRows: InlineButton[][] = [
+    [btnBlue("📣 Set Logs Group", "adm:set_logs")],
+  ];
+
+  if (cfg.logsGroupId) {
+    kbRows.push([
+      btnNeutral("▶️ Send Test Log", "adm:test_logs"),
+      btnNeutral(
+        cfg.logsAlsoDm ? "🔔 Mode: Group + DMs" : "🔕 Mode: Group Only",
+        "adm:toggle_logs_dm",
+      ),
+    ]);
+    kbRows.push([btnRed("🗑️ Clear Logs Group", "adm:clear_logs")]);
+  }
+
+  kbRows.push([
+    btnBlue(
+      isOwnerUser(viewerUserId, cfg)
+        ? `👮 Manage Sudo Admins (${cfg.sudoIds.size})`
+        : `👮 View Sudo Admins (${cfg.sudoIds.size})`,
+      "adm:sudo",
+    ),
+  ]);
+  kbRows.push([btnRed("❌ Back to Admin", "adm:home")]);
+
+  await editOrSend(
+    botToken,
+    chatId,
+    msgId,
+    `📣 <b>LOGS GROUP &amp; SUDO SETTINGS</b>\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n\n` +
+      `<blockquote>` +
+      `📣 <b>Logs Group:</b> ${groupStatus}\n` +
+      `🔔 <b>Alert Delivery:</b> ${modeLabel}\n` +
+      `👑 <b>Owner(s):</b> ${ownerList}\n` +
+      `👮 <b>Sudo Admins:</b> ${sudoList}` +
+      `</blockquote>\n\n` +
+      `<i>Tip: Owner or Sudo can also add this bot to any group and type <code>/setlog</code> there!</i>`,
+    { inline_keyboard: kbRows },
+  );
+}
+
+async function renderSudoManager(
+  botToken: string,
+  chatId: number | string,
+  msgId: number | undefined,
+  viewerUserId: number | string,
+  cfg: BotConfig,
+): Promise<void> {
+  const isOwner = isOwnerUser(viewerUserId, cfg);
+  const ownerList = Array.from(cfg.ownerIds).map((id) => `• <code>${id}</code> (Owner)`).join("\n");
+  const sudoArr = Array.from(cfg.sudoIds);
+  const sudoList =
+    sudoArr.length > 0
+      ? sudoArr.map((id) => `• <code>${id}</code> (Sudo)`).join("\n")
+      : "• <i>No Sudo admins added yet.</i>";
+
+  const kbRows: InlineButton[][] = [];
+  if (isOwner) {
+    kbRows.push([btnBlue("➕ Add Sudo Admin", "adm:sudo_add")]);
+    for (const sid of sudoArr) {
+      kbRows.push([btnRed(`🗑️ Remove Sudo ${sid}`, `adm:sudo_del:${sid}`)]);
+    }
+  }
+  kbRows.push([btnRed("❌ Back to Logs & Sudo Settings", "adm:settings")]);
+
+  await editOrSend(
+    botToken,
+    chatId,
+    msgId,
+    `👮 <b>SUDO ADMINS MANAGER</b>\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n\n` +
+      `<blockquote>` +
+      `${ownerList}\n` +
+      `${sudoList}` +
+      `</blockquote>\n\n` +
+      `<i>Sudo admins can access <code>/admin</code>, check/approve orders, and configure the Logs Group. Only Owners can add/remove Sudo admins.</i>`,
+    { inline_keyboard: kbRows },
+  );
+}
+
+async function sendOrderInspectorById(
+  sql: NeonQueryFunction<false, false>,
+  cfg: BotConfig,
+  chatId: number | string,
+  orderId: string,
+): Promise<void> {
+  const rows = (await sql`
+    SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
+  `) as BotOrderRow[];
+  const o = rows[0];
+  if (!o) {
+    await sendText(cfg.botToken, chatId, "⚠️ Order not found.", {
+      inline_keyboard: [[btnRed("❌ Back to Orders", "adm:orders:all")]],
+    });
+    return;
+  }
+
+  const keys = parseOrderKeys(o);
+  let refStr = "Direct";
+  if (o.ref_code) {
+    const lk = (await sql`
+      SELECT name FROM public.bot_seller_links WHERE code = ${o.ref_code} LIMIT 1
+    `) as { name: string }[];
+    refStr = lk[0] ? `${lk[0].name} (${o.ref_code})` : o.ref_code;
+  }
+
+  const text =
+    `🧾 <b>ORDER INSPECTOR</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n\n` +
+    `<blockquote>` +
+    `🆔 <b>Order ID:</b> <code>${o.order_id}</code>\n` +
+    `ℹ️ <b>Status:</b> <b>${esc(o.status).toUpperCase()}</b>\n` +
+    `👤 <b>User:</b> <code>${o.user_id}</code> (@${esc(o.username || "none")})\n` +
+    `📦 <b>Quantity:</b> ${o.quantity} (${o.order_type})\n` +
+    `💳 <b>Amount:</b> <b>${fmtInr(Number(o.amount))}</b>\n` +
+    `🔗 <b>Source:</b> ${esc(refStr)}\n` +
+    `🏷️ <b>Txn ID:</b> <code>${esc(o.txn_id || "—")}</code>\n` +
+    `🔑 <b>Keys Generated:</b> ${keys.length}/${o.quantity}\n` +
+    `🕒 <b>Created:</b> ${fmtDate(o.created_at)}\n` +
+    `✅ <b>Paid At:</b> ${fmtDate(o.paid_at)}` +
+    `</blockquote>`;
+
+  const kbRows: InlineButton[][] = [];
+  if (o.status !== "paid") {
+    kbRows.push([
+      btnBlue("✅ Approve & Deliver", `adm:approve:${orderId}`),
+      btnNeutral("🔍 Paytm Check", `adm:paytm:${orderId}`),
+    ]);
+  }
+  if (o.status === "delivery_failed") {
+    kbRows.push([btnBlue("🔁 Retry Key Delivery", `adm:retry:${orderId}`)]);
+  }
+  if (o.status === "paid" && keys.length > 0) {
+    kbRows.push([btnBlue("📄 Download Keys File", `dl:${orderId}`)]);
+  }
+  kbRows.push([btnRed("❌ Back to Orders", "adm:orders:all")]);
+
+  await sendText(cfg.botToken, chatId, text, { inline_keyboard: kbRows });
 }
 
 // ============================================================================
@@ -3472,7 +3964,59 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
 
   // ---------------- MESSAGES ----------------
   const msg = update.message;
-  if (!msg || !msg.from || msg.chat.type !== "private") return;
+  if (!msg || !msg.from) return;
+
+  // Group / Supergroup support ONLY for Owner/Sudo `/setlog`, `/setloggroup`, and `/unsetlog` commands
+  if (msg.chat.type === "group" || msg.chat.type === "supergroup") {
+    const gText = (msg.text ?? "").trim();
+    if (!gText.startsWith("/") || !isAdminUser(msg.from.id, cfg)) return;
+    const gCmd = gText.split(/\s+/)[0]!.split("@")[0]!.toLowerCase();
+
+    if (gCmd === "/setlog" || gCmd === "/setloggroup" || gCmd === "/setlogs") {
+      const targetChatId = String(msg.chat.id);
+      const targetTitle = (msg.chat.title ?? "Logs Group").trim();
+      const targetTopicId =
+        typeof msg.message_thread_id === "number" && msg.message_thread_id > 0
+          ? msg.message_thread_id
+          : null;
+
+      await saveLogsGroupConfig(sql, targetChatId, targetTitle, targetTopicId);
+      await sendText(
+        cfg.botToken,
+        msg.chat.id,
+        `✅ <b>PAYMENT LOGS GROUP SAVED!</b>\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `<blockquote>` +
+          `📣 <b>Group:</b> ${esc(targetTitle)}\n` +
+          `🆔 <b>Chat ID:</b> <code>${esc(targetChatId)}</code>` +
+          (targetTopicId ? `\n🧵 <b>Topic ID:</b> <code>${targetTopicId}</code>` : "") +
+          `\n👤 <b>Set by:</b> <code>${msg.from.id}</code>` +
+          `</blockquote>\n\n` +
+          `All payment success, underpayment, and critical alerts will now be sent here.`,
+        undefined,
+        undefined,
+        targetTopicId,
+      );
+      return;
+    }
+
+    if (gCmd === "/unsetlog" || gCmd === "/unsetloggroup" || gCmd === "/clearlog") {
+      await clearLogsGroupConfig(sql);
+      await sendText(
+        cfg.botToken,
+        msg.chat.id,
+        `🗑️ <b>Logs Group Cleared.</b> Payment alerts will go back to Owner &amp; Sudo DMs until a new group is set.`,
+        undefined,
+        undefined,
+        msg.message_thread_id ?? null,
+      );
+      return;
+    }
+
+    return;
+  }
+
+  if (msg.chat.type !== "private") return;
 
   const user = msg.from;
   const text = (msg.text ?? "").trim();
@@ -3494,6 +4038,12 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       const { refCode, intent } = parseStartArg(args[0] ?? "", cfg);
       await upsertBotUser(sql, user, refCode);
       await setBotUserState(sql, user.id, null, null);
+
+      if (intent.startsWith("adm_ord_") && isAdminUser(user.id, cfg)) {
+        const targetOrderId = intent.slice(8);
+        await sendOrderInspectorById(sql, cfg, user.id, targetOrderId);
+        return;
+      }
 
       if (intent === "buy_1") {
         await sendPaymentQr(sql, cfg, user, 1);
@@ -3791,6 +4341,105 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         ],
       },
     );
+    return;
+  }
+
+  if (state === "admin_set_logs_group") {
+    let parsedChatId = "";
+    let parsedTopicId: number | null = null;
+    let parsedTitle = "";
+
+    // Support forwarding any message from the target group/channel
+    const fwdChat =
+      msg.forward_origin?.chat ??
+      msg.forward_origin?.sender_chat ??
+      msg.forward_from_chat;
+
+    if (fwdChat && typeof fwdChat.id === "number" && fwdChat.id < 0) {
+      parsedChatId = String(fwdChat.id);
+      parsedTitle = (fwdChat.title ?? "").trim();
+    } else {
+      // Accept `-1001234567890` OR `-1001234567890/12` (group + topic ID)
+      const mId = /^(-\d{5,20})(?:[\s:/]+(\d{1,12}))?$/.exec(text);
+      if (mId?.[1]) {
+        parsedChatId = mId[1];
+        if (mId[2]) {
+          const tid = Number(mId[2]);
+          if (Number.isFinite(tid) && tid > 0) parsedTopicId = tid;
+        }
+      }
+    }
+
+    if (!parsedChatId) {
+      await sendText(
+        cfg.botToken,
+        user.id,
+        "⚠️ Please send a valid negative group/channel Chat ID (e.g. <code>-1001234567890</code> or <code>-1001234567890/5</code>), forward a message from the group, or run <code>/setlog</code> inside the group.",
+        { inline_keyboard: [[btnRed("❌ Cancel", "adm:settings")]] },
+      );
+      return;
+    }
+
+    // Fetch group title via getChat & verify bot can actually send messages there
+    const chatInfo = await tgApi<{ title?: string; type?: string }>(cfg.botToken, "getChat", {
+      chat_id: parsedChatId,
+    });
+    if (chatInfo.ok && chatInfo.result?.title) {
+      parsedTitle = chatInfo.result.title;
+    }
+
+    const verifyMsg = await sendText(
+      cfg.botToken,
+      parsedChatId,
+      `✅ <b>PAYMENT LOGS GROUP CONNECTED!</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `<blockquote>Payment success, underpayment, and critical alerts will now be delivered here.</blockquote>`,
+      undefined,
+      undefined,
+      parsedTopicId,
+    );
+
+    if (!verifyMsg) {
+      await sendText(
+        cfg.botToken,
+        user.id,
+        `❌ <b>Cannot Send to <code>${esc(parsedChatId)}</code></b>\n\n` +
+          `<blockquote>Add this bot to that group first and give it <b>Send Messages</b> permission (Admin recommended), then try again or run <code>/setlog</code> inside the group.</blockquote>`,
+        { inline_keyboard: [[btnRed("❌ Cancel", "adm:settings")]] },
+      );
+      return;
+    }
+
+    await setBotUserState(sql, user.id, null, null);
+    await saveLogsGroupConfig(sql, parsedChatId, parsedTitle || "Logs Group", parsedTopicId);
+    const updatedCfg = await getEffectiveBotConfig(sql);
+    await renderLogsAndSudoSettings(cfg.botToken, user.id, undefined, user.id, updatedCfg);
+    return;
+  }
+
+  if (state === "admin_sudo_add") {
+    if (!isOwnerUser(user.id, cfg)) {
+      await setBotUserState(sql, user.id, null, null);
+      return;
+    }
+    const cleanId = text.replace(/[^\d]/g, "");
+    if (!/^\d{5,15}$/.test(cleanId)) {
+      await sendText(
+        cfg.botToken,
+        user.id,
+        "⚠️ Please send a valid numeric Telegram User ID (e.g. <code>6831941531</code>).",
+        { inline_keyboard: [[btnRed("❌ Cancel", "adm:sudo")]] },
+      );
+      return;
+    }
+    await setBotUserState(sql, user.id, null, null);
+    const liveCfg = await getEffectiveBotConfig(sql);
+    if (!liveCfg.ownerIds.has(cleanId)) {
+      liveCfg.sudoIds.add(cleanId);
+      await saveSudoIds(sql, liveCfg.sudoIds);
+    }
+    const updatedCfg = await getEffectiveBotConfig(sql);
+    await renderSudoManager(cfg.botToken, user.id, undefined, user.id, updatedCfg);
     return;
   }
 
