@@ -216,227 +216,19 @@ function isAdminUser(userId: string | number, cfg: BotConfig): boolean {
 }
 
 // ============================================================================
-// Formatting & Telegram Bot API 9.4+ Helpers (Colored Buttons + Custom Premium Emojis)
+// Formatting & Telegram Bot API 9.4+ Helpers (Colored Buttons + Copy + Articles)
 // ============================================================================
 type ButtonStyle = "primary" | "danger" | "success";
 
 type InlineButton = {
   text: string;
   style?: ButtonStyle;
-  icon_custom_emoji_id?: string;
   callback_data?: string;
   url?: string;
   copy_text?: { text: string };
 };
 
 type InlineKeyboard = { inline_keyboard: InlineButton[][] };
-
-// 100% Frame-Verified Custom Premium Emoji IDs (AdaptiveStatus + tgiosicons + TgAndroidIcons)
-const CUSTOM_EMOJI_MAP: Record<string, string> = {
-  "💎": "5807465992363710697",
-  "👑": "6028530359875548369",
-  "🛒": "5767111716219605573",
-  "🛍️": "5805553606635559688",
-  "🛍": "5805553606635559688",
-  "📦": "5805232541825992107",
-  "⚡": "5936130851635990622",
-  "🔑": "5897846616966041652",
-  "💰": "6035221690773314447",
-  "💳": "6034847960515219908",
-  "💸": "5935957648697797383",
-  "🧾": "6032768453759389862",
-  "📋": "6030722571412967168",
-  "📄": "5877482652302315100",
-  "📲": "6030784887093464891",
-  "📱": "5316639745411922559",
-  "🍏": "5316901708352207829",
-  "🎉": "5316552445906663502",
-  "👋": "5316753804779026723",
-  "🏠": "5316653334688446735",
-  "📖": "6030776052345737530",
-  "🏆": "5316990468146346495",
-  "💬": "5875465628285931233",
-  "📬": "5875465628285931233",
-  "✅": "5778432163766604235",
-  "❌": "5767262289564536912",
-  "➕": "5771851822897566479",
-  "⛔": "5767310088255576068",
-  "🔄": "5875271289605722323",
-  "🔁": "5875271289605722323",
-  "⏳": "5900126501825418289",
-  "⌛": "5900126501825418289",
-  "🕒": "5913334303395156190",
-  "🗓️": "5913334303395156190",
-  "🗓": "5913334303395156190",
-  "⏱️": "5897961843836669947",
-  "⏱": "5897961843836669947",
-  "⚠️": "5935989710420709120",
-  "⚠": "5935989710420709120",
-  "🚨": "5850309953293653168",
-  "🛡️": "5864128984798730231",
-  "🛡": "5864128984798730231",
-  "🎬": "5883973610606956186",
-  "🧪": "5884479287171485878",
-  "✏️": "5877703202882723539",
-  "✏": "5877703202882723539",
-  "📌": "6035191085452497972",
-  "🔖": "6030467682283818947",
-  "🏷️": "6008163345885040772",
-  "🏷": "6008163345885040772",
-  "🔗": "5812150667812280629",
-  "👤": "6048390817033228573",
-  "👥": "6037533152353864152",
-  "📊": "5794085322400733645",
-  "📈": "5794241397217304511",
-  "📢": "5882223295469722324",
-  "⚙️": "6035128606563241721",
-  "⚙": "6035128606563241721",
-  "🔍": "5811925731785052842",
-  "🗑️": "5877332341331857066",
-  "🗑": "5877332341331857066",
-  "🚀": "5775870512127283512",
-  "🌐": "6007817446398899087",
-  "📡": "5900108617327054997",
-  "🔌": "5882207227897066107",
-  "🗄️": "5316765712745017050",
-  "🗄": "5316765712745017050",
-  "🆔": "6030710030108463274",
-};
-
-// Live whitelist populated once at startup via Telegram `getCustomEmojiStickers` API.
-// If any ID is ever invalid or removed from Telegram, ONLY that ID is skipped —
-// all other valid custom emojis keep working 100% without triggering fallback!
-let verifiedCustomEmojiIds: Set<string> | null = null;
-let emojiVerifyPromise: Promise<void> | null = null;
-
-function resolveValidEmojiId(emojiKey: string): string | null {
-  const id = CUSTOM_EMOJI_MAP[emojiKey];
-  if (!id) return null;
-  if (verifiedCustomEmojiIds && !verifiedCustomEmojiIds.has(id)) return null;
-  return id;
-}
-
-export async function initCustomEmojiWhitelist(botToken: string): Promise<void> {
-  if (!botToken || verifiedCustomEmojiIds) return;
-  if (!emojiVerifyPromise) {
-    emojiVerifyPromise = (async () => {
-      const allUniqueIds = Array.from(new Set(Object.values(CUSTOM_EMOJI_MAP)));
-      const valid = new Set<string>();
-      for (let i = 0; i < allUniqueIds.length; i += 200) {
-        const batch = allUniqueIds.slice(i, i + 200);
-        const res = await tgApiRaw<Array<{ custom_emoji_id?: string }>>(
-          botToken,
-          "getCustomEmojiStickers",
-          { custom_emoji_ids: batch },
-        );
-        if (res.ok && Array.isArray(res.result)) {
-          for (const st of res.result) {
-            if (st?.custom_emoji_id) valid.add(String(st.custom_emoji_id));
-          }
-        } else {
-          console.warn(
-            `[emoji] getCustomEmojiStickers failed (${res.description ?? "unknown"}); using static map.`,
-          );
-          return;
-        }
-      }
-      verifiedCustomEmojiIds = valid;
-      const missing = allUniqueIds.filter((id) => !valid.has(id));
-      console.log(
-        `[emoji] Verified ${valid.size}/${allUniqueIds.length} custom premium emojis with Telegram.` +
-          (missing.length > 0 ? ` Skipped invalid IDs: ${missing.join(", ")}` : ""),
-      );
-    })().finally(() => {
-      emojiVerifyPromise = null;
-    });
-  }
-  await emojiVerifyPromise;
-}
-
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-const SORTED_CUSTOM_EMOJI_KEYS = Object.keys(CUSTOM_EMOJI_MAP).sort((a, b) => b.length - a.length);
-const CUSTOM_EMOJI_REGEX = new RegExp(
-  SORTED_CUSTOM_EMOJI_KEYS.map(escapeRegExp).join("|"),
-  "g",
-);
-
-/**
- * Wraps verified emojis in `<tg-emoji emoji-id="...">emoji</tg-emoji>` for HTML messages/captions.
- * Strictly skips HTML tags, `<code>...</code>`, `<pre>...</pre>`, and existing `<tg-emoji>` blocks.
- */
-function decorateHtmlWithCustomEmojis(html: string): string {
-  if (!html) return html;
-  const parts = html.split(/(<tg-emoji\b[^>]*>[\s\S]*?<\/tg-emoji>|<pre\b[^>]*>[\s\S]*?<\/pre>|<code\b[^>]*>[\s\S]*?<\/code>|<[^>]+>)/gi);
-  return parts
-    .map((part) => {
-      if (!part || part.startsWith("<")) return part;
-      return part.replace(CUSTOM_EMOJI_REGEX, (match) => {
-        const id = resolveValidEmojiId(match);
-        return id ? `<tg-emoji emoji-id="${id}">${match}</tg-emoji>` : match;
-      });
-    })
-    .join("");
-}
-
-/**
- * Strips `<tg-emoji ...>` wrappers back to standard fallback emojis (used only on auto-retry).
- */
-function stripCustomEmojiTags(html: string): string {
-  return html.replace(/<tg-emoji\b[^>]*>([\s\S]*?)<\/tg-emoji>/gi, "$1");
-}
-
-/**
- * Extracts a leading verified emoji from a button label into Telegram Bot API 9.4+
- * `icon_custom_emoji_id`, removing the duplicate plain emoji from the button text.
- */
-function withButtonIcon(rawText: string): { text: string; icon_custom_emoji_id?: string } {
-  for (const key of SORTED_CUSTOM_EMOJI_KEYS) {
-    if (rawText.startsWith(key)) {
-      const rest = rawText.slice(key.length).replace(/^\s+/, "");
-      if (rest) {
-        const id = resolveValidEmojiId(key);
-        if (id) {
-          return { text: rest, icon_custom_emoji_id: id };
-        }
-      }
-      break;
-    }
-  }
-  return { text: rawText };
-}
-
-function decorateKeyboard(kb: InlineKeyboard): InlineKeyboard {
-  return {
-    inline_keyboard: kb.inline_keyboard.map((row) =>
-      row.map((btn) => {
-        if (btn.icon_custom_emoji_id) return btn;
-        const enhanced = withButtonIcon(btn.text);
-        if (!enhanced.icon_custom_emoji_id) return btn;
-        return {
-          ...btn,
-          text: enhanced.text,
-          icon_custom_emoji_id: enhanced.icon_custom_emoji_id,
-        };
-      }),
-    ),
-  };
-}
-
-function stripKeyboardIcons(kb: InlineKeyboard): InlineKeyboard {
-  return {
-    inline_keyboard: kb.inline_keyboard.map((row) =>
-      row.map((btn) => {
-        if (!btn.icon_custom_emoji_id) return btn;
-        const copy: InlineButton = { ...btn };
-        delete copy.icon_custom_emoji_id;
-        return copy;
-      }),
-    ),
-  };
-}
 
 const btnGreen = (text: string, callback_data: string): InlineButton => ({
   text,
@@ -554,7 +346,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function tgApiRaw<T = unknown>(
+async function tgApi<T = unknown>(
   botToken: string,
   method: string,
   body?: Record<string, unknown> | FormData,
@@ -594,108 +386,6 @@ async function tgApiRaw<T = unknown>(
   } finally {
     clearTimeout(timer);
   }
-}
-
-function decorateJsonPayload(
-  body: Record<string, unknown>,
-  opts: { text: boolean; buttons: boolean } = { text: true, buttons: true },
-): {
-  payload: Record<string, unknown>;
-  changed: boolean;
-} {
-  let changed = false;
-  const out: Record<string, unknown> = { ...body };
-  const isHtml = out["parse_mode"] === "HTML";
-
-  if (opts.text && isHtml && typeof out["text"] === "string") {
-    const dec = decorateHtmlWithCustomEmojis(out["text"]);
-    if (dec !== out["text"]) {
-      out["text"] = dec;
-      changed = true;
-    }
-  }
-  if (opts.text && isHtml && typeof out["caption"] === "string") {
-    const dec = decorateHtmlWithCustomEmojis(out["caption"]);
-    if (dec !== out["caption"]) {
-      out["caption"] = dec;
-      changed = true;
-    }
-  }
-  const rm = out["reply_markup"];
-  if (
-    opts.buttons &&
-    rm &&
-    typeof rm === "object" &&
-    Array.isArray((rm as InlineKeyboard).inline_keyboard)
-  ) {
-    out["reply_markup"] = decorateKeyboard(rm as InlineKeyboard);
-    changed = true;
-  }
-
-  return { payload: out, changed };
-}
-
-const DECORATABLE_METHODS = new Set([
-  "sendMessage",
-  "editMessageText",
-  "editMessageCaption",
-  "copyMessage",
-  "sendVideo",
-]);
-
-async function tgApi<T = unknown>(
-  botToken: string,
-  method: string,
-  body?: Record<string, unknown> | FormData,
-): Promise<{
-  ok: boolean;
-  result?: T;
-  description?: string;
-  error_code?: number;
-  parameters?: { retry_after?: number };
-}> {
-  if (!body || body instanceof FormData || !DECORATABLE_METHODS.has(method)) {
-    return tgApiRaw<T>(botToken, method, body);
-  }
-
-  if (!verifiedCustomEmojiIds) {
-    await initCustomEmojiWhitelist(botToken);
-  }
-
-  // Step 1: Full custom emojis in text/caption + button icons
-  const full = decorateJsonPayload(body, { text: true, buttons: true });
-  const res = await tgApiRaw<T>(botToken, method, full.payload);
-  if (res.ok || !full.changed) {
-    return res;
-  }
-
-  const desc = (res.description ?? "").toLowerCase();
-  if (desc.includes("message is not modified")) {
-    return res;
-  }
-
-  if (res.error_code === 400) {
-    console.warn(`[tgApi] ${method} 400 with full custom emojis: ${res.description}`);
-
-    // Step 2: Keep text/caption custom emojis, plain button labels (keeps button colors!)
-    const textOnly = decorateJsonPayload(body, { text: true, buttons: false });
-    if (textOnly.changed) {
-      const r2 = await tgApiRaw<T>(botToken, method, textOnly.payload);
-      if (r2.ok) return r2;
-    }
-
-    // Step 3: Keep button icons, plain text emojis
-    const btnOnly = decorateJsonPayload(body, { text: false, buttons: true });
-    if (btnOnly.changed) {
-      const r3 = await tgApiRaw<T>(botToken, method, btnOnly.payload);
-      if (r3.ok) return r3;
-    }
-
-    // Step 4: Plain fallback (colored buttons still 100% intact)
-    return tgApiRaw<T>(botToken, method, body);
-  }
-
-  return res;
 }
 
 async function getBotUsername(botToken: string): Promise<string> {
@@ -793,35 +483,20 @@ async function sendPhotoBuffer(
   caption: string,
   replyMarkup?: InlineKeyboard,
 ): Promise<TgMessage | null> {
-  if (!verifiedCustomEmojiIds) {
-    await initCustomEmojiWhitelist(botToken);
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("caption", caption);
+  form.append("parse_mode", "HTML");
+  if (replyMarkup) {
+    form.append("reply_markup", JSON.stringify(replyMarkup));
   }
-  const buildForm = (useCustom: boolean): FormData => {
-    const form = new FormData();
-    form.append("chat_id", String(chatId));
-    form.append("caption", useCustom ? decorateHtmlWithCustomEmojis(caption) : stripCustomEmojiTags(caption));
-    form.append("parse_mode", "HTML");
-    if (replyMarkup) {
-      const kb = useCustom ? decorateKeyboard(replyMarkup) : stripKeyboardIcons(replyMarkup);
-      form.append("reply_markup", JSON.stringify(kb));
-    }
-    const ab = pngBytes.buffer.slice(
-      pngBytes.byteOffset,
-      pngBytes.byteOffset + pngBytes.byteLength,
-    ) as ArrayBuffer;
-    form.append("photo", new Blob([ab], { type: "image/png" }), filename);
-    return form;
-  };
-
-  const res = await tgApi<TgMessage>(botToken, "sendPhoto", buildForm(true));
-  if (res.ok) return res.result ?? null;
-
-  if (res.error_code === 400) {
-    console.warn(`[sendPhoto] Retrying without custom emojis (${res.description ?? "400"})`);
-    const retry = await tgApi<TgMessage>(botToken, "sendPhoto", buildForm(false));
-    return retry.ok ? (retry.result ?? null) : null;
-  }
-  return null;
+  const ab = pngBytes.buffer.slice(
+    pngBytes.byteOffset,
+    pngBytes.byteOffset + pngBytes.byteLength,
+  ) as ArrayBuffer;
+  form.append("photo", new Blob([ab], { type: "image/png" }), filename);
+  const res = await tgApi<TgMessage>(botToken, "sendPhoto", form);
+  return res.ok ? (res.result ?? null) : null;
 }
 
 const __botDir = path.dirname(fileURLToPath(import.meta.url));
@@ -879,43 +554,28 @@ async function editPhotoMediaBuffer(
   replyMarkup?: InlineKeyboard,
 ): Promise<boolean> {
   if (!chatId || !messageId) return false;
-  if (!verifiedCustomEmojiIds) {
-    await initCustomEmojiWhitelist(botToken);
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("message_id", String(Number(messageId)));
+  form.append(
+    "media",
+    JSON.stringify({
+      type: "photo",
+      media: "attach://banner",
+      caption,
+      parse_mode: "HTML",
+    }),
+  );
+  if (replyMarkup) {
+    form.append("reply_markup", JSON.stringify(replyMarkup));
   }
-
-  const buildForm = (useCustom: boolean): FormData => {
-    const form = new FormData();
-    form.append("chat_id", String(chatId));
-    form.append("message_id", String(Number(messageId)));
-    form.append(
-      "media",
-      JSON.stringify({
-        type: "photo",
-        media: "attach://banner",
-        caption: useCustom ? decorateHtmlWithCustomEmojis(caption) : stripCustomEmojiTags(caption),
-        parse_mode: "HTML",
-      }),
-    );
-    if (replyMarkup) {
-      const kb = useCustom ? decorateKeyboard(replyMarkup) : stripKeyboardIcons(replyMarkup);
-      form.append("reply_markup", JSON.stringify(kb));
-    }
-    const ab = pngBytes.buffer.slice(
-      pngBytes.byteOffset,
-      pngBytes.byteOffset + pngBytes.byteLength,
-    ) as ArrayBuffer;
-    form.append("banner", new Blob([ab], { type: "image/png" }), filename);
-    return form;
-  };
-
-  const res = await tgApi(botToken, "editMessageMedia", buildForm(true));
-  if (res.ok) return true;
-
-  if (res.error_code === 400 && !(res.description ?? "").toLowerCase().includes("message is not modified")) {
-    const retry = await tgApi(botToken, "editMessageMedia", buildForm(false));
-    return retry.ok;
-  }
-  return false;
+  const ab = pngBytes.buffer.slice(
+    pngBytes.byteOffset,
+    pngBytes.byteOffset + pngBytes.byteLength,
+  ) as ArrayBuffer;
+  form.append("banner", new Blob([ab], { type: "image/png" }), filename);
+  const res = await tgApi(botToken, "editMessageMedia", form);
+  return res.ok;
 }
 
 async function swapQrMessageWithStatusBanner(
@@ -957,23 +617,13 @@ async function sendDocumentText(
   filename: string,
   caption: string,
 ): Promise<TgMessage | null> {
-  const buildForm = (useCustom: boolean): FormData => {
-    const form = new FormData();
-    form.append("chat_id", String(chatId));
-    form.append("caption", useCustom ? decorateHtmlWithCustomEmojis(caption) : stripCustomEmojiTags(caption));
-    form.append("parse_mode", "HTML");
-    form.append("document", new Blob([content], { type: "text/plain;charset=utf-8" }), filename);
-    return form;
-  };
-
-  const res = await tgApi<TgMessage>(botToken, "sendDocument", buildForm(true));
-  if (res.ok) return res.result ?? null;
-
-  if (res.error_code === 400) {
-    const retry = await tgApi<TgMessage>(botToken, "sendDocument", buildForm(false));
-    return retry.ok ? (retry.result ?? null) : null;
-  }
-  return null;
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("caption", caption);
+  form.append("parse_mode", "HTML");
+  form.append("document", new Blob([content], { type: "text/plain;charset=utf-8" }), filename);
+  const res = await tgApi<TgMessage>(botToken, "sendDocument", form);
+  return res.ok ? (res.result ?? null) : null;
 }
 
 // ============================================================================
@@ -1142,7 +792,7 @@ async function sendTutorialVideo(
 function afterKeyAndroidCaption(hasIosVideo: boolean): string {
   const iosNote = hasIosVideo ? "" : "\n<i>(iOS guide coming soon)</i>";
   return (
-    `📱 <b>Android Setup Guide</b>\n\n` +
+    `🤖 <b>Android Setup Guide</b>\n\n` +
     `1. Open <b>zimbolaclux.shop</b> in Chrome\n` +
     `2. Tap ⋮ → <b>Add to Home Screen</b>\n` +
     `3. Open app, paste your key &amp; tap <b>Unlock</b>` +
@@ -1151,7 +801,7 @@ function afterKeyAndroidCaption(hasIosVideo: boolean): string {
 }
 
 function afterKeyIosCaption(): string {
-  return `🍏 <b>iOS Setup Guide</b>\nWatch this quick video to install &amp; unlock your key on iPhone.`;
+  return `📱 <b>iOS Setup Guide</b>\nWatch this quick video to install &amp; unlock your key on iPhone.`;
 }
 
 async function sendAfterKeySetupVideos(
@@ -1577,8 +1227,8 @@ async function generateDirectNeonKeys(
 // ============================================================================
 function mainMenuKb(userId: number | string, cfg: BotConfig, supportUrl: string): InlineKeyboard {
   const rows: InlineButton[][] = [
-    [btnGreen(`🛒 Buy Keys`, "menu:buy")],
-    [btnNeutral("🔑 My Orders", "menu:orders"), btnNeutral("📖 Guide & FAQ", "menu:guide")],
+    [btnGreen(`🛍️ Buy Keys`, "menu:buy")],
+    [btnNeutral("🔑 My Orders", "menu:orders"), btnNeutral("💡 Guide & FAQ", "menu:guide")],
   ];
 
   if (supportUrl) {
@@ -1596,19 +1246,19 @@ function welcomeText(firstName: string | null | undefined, cfg: BotConfig): stri
   const validity = cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} Days`;
   return (
     `💎 <b>${esc(cfg.shopName)}</b>\n\n` +
-    `👋 Hi <b>${esc(firstName || "there")}</b>! Instant access keys via UPI.\n\n` +
+    `✨ Hi <b>${esc(firstName || "there")}</b>! Instant access keys via UPI.\n\n` +
     `<blockquote>` +
     `⚡ <b>Single Key:</b> ${fmtInr(cfg.singlePrice)} (1 device · ${validity})\n` +
     `💎 <b>Bulk Keys:</b> ${fmtInr(cfg.bulkPrice)}/key <i>(Min ${cfg.bulkMin} · Save ${savePct(cfg)}%)</i>` +
     `</blockquote>\n\n` +
-    `Tap <b>🛒 Buy Keys</b> below to order.`
+    `Tap <b>🛍️ Buy Keys</b> below to order.`
   );
 }
 
 function buyChoiceUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
   const validity = cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} Days`;
   const text =
-    `🛒 <b>Buy Access Keys</b>\n\n` +
+    `🛍️ <b>Buy Access Keys</b>\n\n` +
     `<blockquote>` +
     `⚡ <b>Single Key — ${fmtInr(cfg.singlePrice)}</b>\n` +
     `• 1 device · ${validity} · Instant auto-delivery\n\n` +
@@ -1616,7 +1266,7 @@ function buyChoiceUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
     `• Min ${cfg.bulkMin} keys · Copyable list + <code>.txt</code> file` +
     `</blockquote>\n\n` +
     `<blockquote expandable>` +
-    `📌 <b>HOW PAYTM UPI PAYMENT WORKS (TAP TO EXPAND)</b>\n` +
+    `ℹ️ <b>HOW PAYTM UPI PAYMENT WORKS (TAP TO EXPAND)</b>\n` +
     `• Pick Single or Bulk to get your unique Order ID Paytm QR.\n` +
     `• Scan QR in any UPI app and <b>manually enter the exact amount</b> shown below the QR.\n` +
     `• Your key unlocks and delivers automatically right after payment!` +
@@ -1640,7 +1290,7 @@ function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
     `📦 <b>Minimum:</b> ${cfg.bulkMin} keys · Copyable list + <code>.txt</code> file` +
     `</blockquote>\n\n` +
     `<blockquote expandable>` +
-    `📌 <b>BULK PAYMENT NOTE (TAP TO EXPAND)</b>\n` +
+    `ℹ️ <b>BULK PAYMENT NOTE (TAP TO EXPAND)</b>\n` +
     `• Scan the Paytm QR and <b>manually enter the exact total amount</b> shown on checkout.\n` +
     `• All unique keys deliver immediately after verification.` +
     `</blockquote>\n\n` +
@@ -1658,7 +1308,7 @@ function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
   }
   if (row.length > 0) rows.push(row);
 
-  rows.push([btnGreen("✏️ Enter Custom Quantity", "menu:bulk_custom")]);
+  rows.push([btnGreen("🔢 Enter Custom Quantity", "menu:bulk_custom")]);
   rows.push([btnRed("❌ Back", "menu:buy")]);
   return { text, kb: { inline_keyboard: rows } };
 }
@@ -1666,7 +1316,7 @@ function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
 function guideArticleUi(cfg: BotConfig, supportUrl: string): { text: string; kb: InlineKeyboard } {
   const validity = cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} Days`;
   const text =
-    `📖 <b>Quick Guide</b>\n\n` +
+    `💡 <b>Quick Guide</b>\n\n` +
     `<blockquote>` +
     `<b>1. Buy:</b> Tap <b>Buy Keys</b> → scan UPI QR → pay before timer ends.\n` +
     `<b>2. Unlock:</b> Copy your key, paste on <b>zimbolaclux.shop</b> &amp; tap Unlock (${validity}).\n` +
@@ -1675,8 +1325,8 @@ function guideArticleUi(cfg: BotConfig, supportUrl: string): { text: string; kb:
     `</blockquote>`;
 
   const rows: InlineButton[][] = [
-    [btnGreen("🛒 Buy Keys Now", "menu:buy")],
-    [btnNeutral("🎬 How to Buy Video", "menu:vid_buy")],
+    [btnGreen("🛍️ Buy Keys Now", "menu:buy")],
+    [btnNeutral("▶️ How to Buy Video", "menu:vid_buy")],
   ];
   if (supportUrl) {
     rows.push([btnUrl("💬 Contact Support", supportUrl)]);
@@ -1696,7 +1346,7 @@ async function adminHomeUi(
     `👥 <b>Total Users:</b> ${st.total_users.toLocaleString("en-IN")}\n` +
     `🛍️ <b>Total Buyers:</b> ${st.total_buyers.toLocaleString("en-IN")}\n` +
     `🔑 <b>Keys Sold:</b> ${st.total_keys.toLocaleString("en-IN")}\n` +
-    `💰 <b>Total Revenue:</b> ${fmtInr(st.total_revenue)}\n` +
+    `💵 <b>Total Revenue:</b> ${fmtInr(st.total_revenue)}\n` +
     `📈 <b>Last 24h:</b> ${st.orders_24h} orders · ${fmtInr(st.revenue_24h)}\n` +
     `⏳ <b>Pending Orders:</b> ${st.pending_orders}` +
     `</blockquote>\n\n` +
@@ -1706,7 +1356,7 @@ async function adminHomeUi(
     inline_keyboard: [
       [btnBlue("📊 Detailed Stats", "adm:stats"), btnBlue("📢 Broadcast", "adm:bc")],
       [btnBlue("🔗 Seller Links & Team", "adm:links"), btnBlue("🧾 Orders", "adm:orders:all")],
-      [btnBlue("💰 Update Prices", "adm:pricing"), btnBlue("🎬 Tutorial Videos", "adm:videos")],
+      [btnBlue("💳 Update Prices", "adm:pricing"), btnBlue("▶️ Tutorial Videos", "adm:videos")],
       [btnNeutral("⚙️ System Health", "adm:health"), btnNeutral("🔄 Refresh", "adm:home")],
       [btnRed("❌ Back to Store Menu", "menu:home")],
     ],
@@ -1761,8 +1411,8 @@ function buildCheckoutCaption(
   const isBulk = qty > 1;
   const header = isBulk ? `💎 <b>Bulk Checkout (${qty} Keys)</b>` : `⚡ <b>Paytm UPI Checkout</b>`;
   const amountLine = isBulk
-    ? `💰 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b> <i>(${qty} × ${fmtInr(unitPrice)})</i>`
-    : `💰 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b>`;
+    ? `💳 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b> <i>(${qty} × ${fmtInr(unitPrice)})</i>`
+    : `💳 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b>`;
 
   const mins = Math.max(1, Math.ceil(remainingSec / 60));
   const expClock = formatIstTimeShort(expiresAt);
@@ -1776,7 +1426,7 @@ function buildCheckoutCaption(
   }
 
   const manualAmountNote = cfg.paytmPrefillAmount
-    ? `📲 Scan QR with any UPI app and confirm exact <b>${fmtInr(amount)}</b>.`
+    ? `📱 Scan QR with any UPI app and confirm exact <b>${fmtInr(amount)}</b>.`
     : `⚠️ <b>MANUAL AMOUNT:</b> Scan QR &amp; khud exact <b>${fmtInr(amount)}</b> bharna hai!`;
 
   return (
@@ -1788,7 +1438,7 @@ function buildCheckoutCaption(
     `${manualAmountNote}` +
     `</blockquote>\n\n` +
     `<blockquote expandable>` +
-    `📲 <b>HOW TO PAY (TAP TO EXPAND)</b>\n` +
+    `📱 <b>HOW TO PAY (TAP TO EXPAND)</b>\n` +
     `1. Scan this Paytm QR in <b>PhonePe, GPay, Paytm, FamPay</b>, or any UPI app.\n` +
     `2. Manually enter exact <b>${fmtInr(amount)}</b> (kam ya zyada amount mat bharna).\n` +
     `3. Order ID <code>${orderId}</code> auto-linked hai — payment hote hi key automatically aa jayegi.\n` +
@@ -1811,8 +1461,8 @@ function buildExpiredCaption(order: BotOrderRow, reasonText: string): string {
     `❌ <b>QR Expired — Do Not Pay</b>\n\n` +
     `<blockquote>` +
     `🧾 <b>Order ID:</b> <code>${order.order_id}</code>\n` +
-    `💰 <b>Amount:</b> ${fmtInr(Number(order.amount))}\n` +
-    `📌 <b>Status:</b> ${esc(reasonText)}` +
+    `💳 <b>Amount:</b> ${fmtInr(Number(order.amount))}\n` +
+    `ℹ️ <b>Status:</b> ${esc(reasonText)}` +
     `</blockquote>\n\n` +
     `Tap below to generate a fresh QR.`
   );
@@ -2016,8 +1666,8 @@ async function deliverOrder(
     `✅ <b>Payment Confirmed</b>\n\n` +
       `<blockquote>` +
       `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-      `💰 <b>Paid:</b> <b>${fmtInr(Number(order.amount) || 0)}</b>\n` +
-      `🔖 <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>` +
+      `💳 <b>Paid:</b> <b>${fmtInr(Number(order.amount) || 0)}</b>\n` +
+      `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>` +
       `</blockquote>\n\n` +
       `🔑 <i>Your key has been delivered below — do not pay again.</i>`,
   );
@@ -2063,7 +1713,7 @@ async function deliverOrder(
           `━━━━━━━━━━━━━━━━━━━━\n` +
           `🧾 Order: <code>${orderId}</code>\n` +
           `👤 Buyer: <code>${userId}</code> (${esc(buyerTag)})\n` +
-          `💰 Paid: <b>${fmtInr(amount)}</b>\n` +
+          `💳 Paid: <b>${fmtInr(amount)}</b>\n` +
           `❌ Error: <code>${esc(errMsg)}</code>`,
         {
           inline_keyboard: [[btnBlue("🔁 Retry Key Delivery", `adm:retry:${orderId}`)]],
@@ -2086,8 +1736,8 @@ async function deliverOrder(
     const singleKey = keys[0] ?? "";
     const singleKb: InlineKeyboard = {
       inline_keyboard: [
-        [btnCopyBlue("📋 Copy Access Key", singleKey)],
-        [btnGreen("🛒 Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
+        [btnCopyBlue("📑 Copy Access Key", singleKey)],
+        [btnGreen("🛍️ Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
       ],
     };
 
@@ -2097,14 +1747,14 @@ async function deliverOrder(
       `🎉 <b>PAYMENT CONFIRMED!</b>\n\n` +
         `<blockquote>` +
         `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-        `💰 <b>Paid:</b> <b>${fmtInr(amount)}</b>\n` +
-        `🔖 <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>\n\n` +
+        `💳 <b>Paid:</b> <b>${fmtInr(amount)}</b>\n` +
+        `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>\n\n` +
         `🔑 <b>Your Access Key:</b>\n` +
         `<code>${esc(singleKey)}</code>` +
         `</blockquote>\n\n` +
         `<blockquote expandable>` +
         `🛡️ <b>HOW TO ACTIVATE (TAP TO EXPAND)</b>\n` +
-        `1. Tap <b>📋 Copy Access Key</b> below.\n` +
+        `1. Tap <b>📑 Copy Access Key</b> below.\n` +
         `2. Open <b>${esc(cfg.websiteUrl.replace(/^https?:\/\//i, ""))}</b> &amp; paste your key.\n` +
         `3. Tap <b>Unlock</b> — 1 key works on 1 device only.\n` +
         `4. Past keys stay saved anytime under <b>🔑 My Orders</b>.` +
@@ -2126,7 +1776,7 @@ async function deliverOrder(
     const bulkKb: InlineKeyboard = {
       inline_keyboard: [
         [btnBlue(`📄 Download ${qty} Keys (.txt)`, `dl:${orderId}`)],
-        [btnGreen("🛒 Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
+        [btnGreen("🛍️ Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
       ],
     };
 
@@ -2137,8 +1787,8 @@ async function deliverOrder(
         `<blockquote>` +
         `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
         `📦 <b>Quantity:</b> <b>${qty} Keys</b>\n` +
-        `💰 <b>Paid:</b> <b>${fmtInr(amount)}</b>\n` +
-        `🔖 <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>` +
+        `💳 <b>Paid:</b> <b>${fmtInr(amount)}</b>\n` +
+        `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>` +
         `</blockquote>` +
         `${preview}\n\n` +
         `📄 <i>All ${qty} keys are also attached below as a clean <code>.txt</code> file.</i>`,
@@ -2174,14 +1824,14 @@ async function deliverOrder(
     await sendText(
       cfg.botToken,
       adminId,
-      `💸 <b>NEW SALE COMPLETED</b> <i>(${esc(verifiedBy)})</i>\n` +
+      `💵 <b>NEW SALE COMPLETED</b> <i>(${esc(verifiedBy)})</i>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `<blockquote>` +
         `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
         `👤 <b>Buyer:</b> <code>${userId}</code> (${esc(buyerTag)})\n` +
         `📦 <b>Type:</b> ${qty > 1 ? "Bulk" : "Single"} (${qty} key${qty > 1 ? "s" : ""})\n` +
-        `💰 <b>Amount:</b> <b>${fmtInr(amount)}</b>\n` +
-        `🔖 <b>Txn ID:</b> <code>${esc(txnId || "Manual")}</code>` +
+        `💳 <b>Amount:</b> <b>${fmtInr(amount)}</b>\n` +
+        `🏷️ <b>Txn ID:</b> <code>${esc(txnId || "Manual")}</code>` +
         `${sellerLine}` +
         `</blockquote>`,
     );
@@ -2212,9 +1862,9 @@ async function notifyUnderpaidOnce(
     `⚠️ <b>Incomplete Amount Received</b>\n\n` +
       `<blockquote>` +
       `🧾 <b>Order ID:</b> <code>${order.order_id}</code>\n` +
-      `💰 <b>Required Amount:</b> <b>${fmtInr(expected)}</b>\n` +
-      `💸 <b>Received Amount:</b> <b>${fmtInr(paidAmount)}</b>\n` +
-      `🔖 <b>UTR / Ref:</b> <code>${esc(txnId || "—")}</code>` +
+      `💳 <b>Required Amount:</b> <b>${fmtInr(expected)}</b>\n` +
+      `💵 <b>Received Amount:</b> <b>${fmtInr(paidAmount)}</b>\n` +
+      `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "—")}</code>` +
       `</blockquote>\n\n` +
       `Key auto-deliver sirf exact amount (<b>${fmtInr(expected)}</b>) pay karne par hoti hai. Please contact Support with your Order ID.`,
     userKb,
@@ -2228,8 +1878,8 @@ async function notifyUnderpaidOnce(
         `<blockquote>` +
         `🧾 <b>Order:</b> <code>${order.order_id}</code>\n` +
         `👤 <b>Buyer:</b> <code>${order.user_id}</code> (${order.username ? `@${esc(order.username)}` : "No username"})\n` +
-        `💰 <b>Expected:</b> ${fmtInr(expected)} · <b>Paid:</b> ${fmtInr(paidAmount)}\n` +
-        `🔖 <b>UTR:</b> <code>${esc(txnId || "—")}</code>` +
+        `💳 <b>Expected:</b> ${fmtInr(expected)} · <b>Paid:</b> ${fmtInr(paidAmount)}\n` +
+        `🏷️ <b>UTR:</b> <code>${esc(txnId || "—")}</code>` +
         `</blockquote>`,
       { inline_keyboard: [[btnBlue("🔍 Inspect Order", `adm:ord:${order.order_id}`)]] },
     );
@@ -2492,7 +2142,7 @@ async function handleAdminCallback(
       `🛍️ <b>Total Buyers:</b> ${st.total_buyers.toLocaleString("en-IN")} <i>(${conv.toFixed(1)}% conversion)</i>\n` +
       `🧾 <b>Paid Orders:</b> ${st.paid_orders.toLocaleString("en-IN")} <i>(${st.single_orders} single · ${st.bulk_orders} bulk)</i>\n` +
       `🔑 <b>Total Keys Delivered:</b> ${st.total_keys.toLocaleString("en-IN")}\n` +
-      `💰 <b>All-Time Revenue:</b> <b>${fmtInr(st.total_revenue)}</b>` +
+      `💵 <b>All-Time Revenue:</b> <b>${fmtInr(st.total_revenue)}</b>` +
       `</blockquote>\n\n` +
       `⚡ <b>Last 24 Hours:</b>\n` +
       `• Orders: <b>${st.orders_24h}</b> · Keys: <b>${st.keys_24h}</b> · Revenue: <b>${fmtInr(st.revenue_24h)}</b>\n` +
@@ -2644,7 +2294,7 @@ async function handleAdminCallback(
       `<blockquote>` +
         `🏷️ <b>Active Links:</b> ${links.length}\n` +
         `🛍️ <b>Team Buyers:</b> ${teamBuyers.toLocaleString("en-IN")}\n` +
-        `💰 <b>Team Revenue:</b> <b>${fmtInr(teamRev)}</b>` +
+        `💵 <b>Team Revenue:</b> <b>${fmtInr(teamRev)}</b>` +
         `</blockquote>\n`,
       links.length === 0
         ? "No seller links created yet. Tap <b>➕ Create New Seller Link</b> to generate one for your team."
@@ -2679,7 +2329,7 @@ async function handleAdminCallback(
       msgId,
       `➕ <b>CREATE SELLER / TEAM LINK</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
-        `✏️ Enter a <b>name</b> for this seller link\n` +
+        `✍️ Enter a <b>name</b> for this seller link\n` +
         `<i>(Example: Rahul Team, Instagram Ads, Reseller 1)</i>:`,
       { inline_keyboard: [[btnRed("❌ Cancel", "adm:links")]] },
     );
@@ -2703,7 +2353,7 @@ async function handleAdminCallback(
         return (
           `<b>${idx + 1}. ${esc(l.name)}</b> (<code>${l.code}</code>)\n` +
           `   👥 Users: <b>${l.total_users}</b> · 🛍️ Buyers: <b>${l.total_buyers}</b> (${conv}%)\n` +
-          `   🔑 Keys: <b>${l.total_keys}</b> · 💰 Revenue: <b>${fmtInr(l.total_revenue)}</b>`
+          `   🔑 Keys: <b>${l.total_keys}</b> · 💵 Revenue: <b>${fmtInr(l.total_revenue)}</b>`
         );
       })
       .join("\n\n");
@@ -2747,7 +2397,7 @@ async function handleAdminCallback(
       `🔗 <b>SELLER LINK STATS</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
         `🏷️ <b>Name:</b> ${esc(st.name)}\n` +
-        `🗓️ <b>Created:</b> ${fmtDate(st.created_at)}\n\n` +
+        `📅 <b>Created:</b> ${fmtDate(st.created_at)}\n\n` +
         `🔗 <b>Shareable Link:</b>\n` +
         `<code>${esc(shareUrl)}</code>\n\n` +
         `<blockquote>` +
@@ -2755,11 +2405,11 @@ async function handleAdminCallback(
         `🛍️ <b>Total Buyers:</b> ${st.total_buyers.toLocaleString("en-IN")} <i>(${conv.toFixed(1)}% conversion)</i>\n` +
         `🧾 <b>Paid Orders:</b> ${st.paid_orders.toLocaleString("en-IN")} <i>(${st.single_orders} single · ${st.bulk_orders} bulk)</i>\n` +
         `🔑 <b>Total Keys Sold:</b> ${st.total_keys.toLocaleString("en-IN")}\n` +
-        `💰 <b>Total Revenue:</b> <b>${fmtInr(st.total_revenue)}</b>` +
+        `💵 <b>Total Revenue:</b> <b>${fmtInr(st.total_revenue)}</b>` +
         `</blockquote>`,
       {
         inline_keyboard: [
-          [btnCopyBlue("📋 Copy Seller Link", shareUrl)],
+          [btnCopyBlue("📑 Copy Seller Link", shareUrl)],
           [
             btnBlue("🛍️ Buyers List", `adm:link_buyers:${code}`),
             btnNeutral("🔄 Refresh", `adm:link_view:${code}`),
@@ -2855,7 +2505,7 @@ async function handleAdminCallback(
     const lines = [`🧾 <b>${header}</b>\n━━━━━━━━━━━━━━━━━━━━\n`];
     const kbRows: InlineButton[][] = [
       [
-        filt === "all" ? btnBlue("📋 All •", "adm:orders:all") : btnNeutral("📋 All", "adm:orders:all"),
+        filt === "all" ? btnBlue("📑 All •", "adm:orders:all") : btnNeutral("📑 All", "adm:orders:all"),
         filt === "pending"
           ? btnBlue("⏳ Pending •", "adm:orders:pending")
           : btnNeutral("⏳ Pending", "adm:orders:pending"),
@@ -2922,12 +2572,12 @@ async function handleAdminCallback(
       `━━━━━━━━━━━━━━━━━━━━\n\n` +
       `<blockquote>` +
       `🆔 <b>Order ID:</b> <code>${o.order_id}</code>\n` +
-      `📌 <b>Status:</b> <b>${esc(o.status).toUpperCase()}</b>\n` +
+      `ℹ️ <b>Status:</b> <b>${esc(o.status).toUpperCase()}</b>\n` +
       `👤 <b>User:</b> <code>${o.user_id}</code> (@${esc(o.username || "none")})\n` +
       `📦 <b>Quantity:</b> ${o.quantity} (${o.order_type})\n` +
-      `💰 <b>Amount:</b> <b>${fmtInr(Number(o.amount))}</b>\n` +
+      `💳 <b>Amount:</b> <b>${fmtInr(Number(o.amount))}</b>\n` +
       `🔗 <b>Source:</b> ${esc(refStr)}\n` +
-      `🔖 <b>Txn ID:</b> <code>${esc(o.txn_id || "—")}</code>\n` +
+      `🏷️ <b>Txn ID:</b> <code>${esc(o.txn_id || "—")}</code>\n` +
       `🔑 <b>Keys Generated:</b> ${keys.length}/${o.quantity}\n` +
       `🕒 <b>Created:</b> ${fmtDate(o.created_at)}\n` +
       `✅ <b>Paid At:</b> ${fmtDate(o.paid_at)}` +
@@ -3026,8 +2676,8 @@ async function handleAdminCallback(
         `<blockquote>` +
         `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
         `📡 <b>Status:</b> <b>${esc(st.status)}</b> · Paid: <b>${st.paid}</b>${st.underpaid ? ` (⚠️ Underpaid: ${fmtInr(st.paidAmount)})` : ""}\n` +
-        `💰 <b>Expected:</b> ${fmtInr(expected)} · <b>Received:</b> ${fmtInr(st.paidAmount)}\n` +
-        `🔖 <b>UTR / Txn:</b> <code>${esc(st.txnId || "—")}</code>` +
+        `💳 <b>Expected:</b> ${fmtInr(expected)} · <b>Received:</b> ${fmtInr(st.paidAmount)}\n` +
+        `🏷️ <b>UTR / Txn:</b> <code>${esc(st.txnId || "—")}</code>` +
         `</blockquote>\n\n` +
         `<blockquote expandable><pre>${esc(masked.slice(0, 2200))}</pre></blockquote>`,
       { inline_keyboard: [[btnRed("❌ Back to Order", `adm:ord:${orderId}`)]] },
@@ -3042,7 +2692,7 @@ async function handleAdminCallback(
       cfg.botToken,
       chatId,
       msgId,
-      `💰 <b>KEY PRICING MANAGER</b>\n` +
+      `💳 <b>KEY PRICING MANAGER</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
         `<blockquote>` +
         `⚡ <b>Single Key Price:</b> <b>${fmtInr(liveCfg.singlePrice)}</b>\n` +
@@ -3109,12 +2759,12 @@ async function handleAdminCallback(
       `⚙️ <b>SYSTEM HEALTH &amp; CONFIG</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
         `<blockquote>` +
-        `🗄️ <b>Database:</b> ✅ Neon PostgreSQL (Direct Key Sync)\n` +
+        `💾 <b>Database:</b> ✅ Neon PostgreSQL (Direct Key Sync)\n` +
         `📡 <b>Webhook:</b> <code>${esc(whUrl)}</code>\n` +
-        `📬 <b>Pending Updates:</b> ${pendingCnt}\n` +
+        `📥 <b>Pending Updates:</b> ${pendingCnt}\n` +
         `💳 <b>Gateway:</b> Paytm Merchant QR (OrderID + ${cfg.paytmPrefillAmount ? "Auto Amount" : "Manual Amount"})\n` +
         `🆔 <b>Paytm MID:</b> <code>${esc(cfg.paytmMid ? `${cfg.paytmMid.slice(0, 4)}••••${cfg.paytmMid.slice(-4)}` : "Not Set")}</code>\n` +
-        `📲 <b>Paytm UPI:</b> <code>${esc(cfg.paytmUpi || "Not Set")}</code>\n` +
+        `📱 <b>Paytm UPI:</b> <code>${esc(cfg.paytmUpi || "Not Set")}</code>\n` +
         `🔗 <b>Check API:</b> <code>${esc(cfg.paytmCheckApi)}</code>\n` +
         `⏳ <b>QR Expiry:</b> ${cfg.orderTimeoutMin}m · <b>Auto-Poll:</b> every ${cfg.pollIntervalSec}s\n` +
         `⚡ <b>Single Price:</b> ${fmtInr(cfg.singlePrice)}\n` +
@@ -3123,7 +2773,7 @@ async function handleAdminCallback(
         `</blockquote>`,
       {
         inline_keyboard: [
-          [btnBlue("🔄 Sweep Pending Payments", "adm:sweep"), btnBlue("🔌 Test Paytm API", "adm:test_paytm")],
+          [btnBlue("🔄 Sweep Pending Payments", "adm:sweep"), btnBlue("📡 Test Paytm API", "adm:test_paytm")],
           [btnNeutral("🔄 Refresh", "adm:health"), btnRed("❌ Back to Admin", "adm:home")],
         ],
       },
@@ -3192,21 +2842,21 @@ async function handleAdminCallback(
       cfg.botToken,
       chatId,
       msgId,
-      `🎬 <b>TUTORIAL VIDEOS MANAGER</b>\n` +
+      `▶️ <b>TUTORIAL VIDEOS MANAGER</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
         `<blockquote>` +
-        `🎬 <b>How to Buy (/start):</b>\n${fmtRef(buyRef)}\n\n` +
-        `📱 <b>After Key (Android):</b>\n${fmtRef(andRef)}\n\n` +
-        `🍏 <b>After Key (iOS):</b>\n${fmtRef(iosRef)}` +
+        `▶️ <b>How to Buy (/start):</b>\n${fmtRef(buyRef)}\n\n` +
+        `🤖 <b>After Key (Android):</b>\n${fmtRef(andRef)}\n\n` +
+        `📱 <b>After Key (iOS):</b>\n${fmtRef(iosRef)}` +
         `</blockquote>\n\n` +
         `<i>Make sure this bot is added as Admin in your database channel so videos copy cleanly.</i>\n` +
         `Tap a button below to update any video with a channel link or direct video:`,
       {
         inline_keyboard: [
-          [btnBlue("🎬 Update How to Buy", "adm:vid_set:how_to_buy")],
-          [btnBlue("📱 Update Android Video", "adm:vid_set:after_key_android")],
-          [btnBlue("🍏 Set / Update iOS Video", "adm:vid_set:after_key_ios")],
-          [btnNeutral("🧪 Test / Preview Videos", "adm:vid_test")],
+          [btnBlue("▶️ Update How to Buy", "adm:vid_set:how_to_buy")],
+          [btnBlue("🤖 Update Android Video", "adm:vid_set:after_key_android")],
+          [btnBlue("📱 Set / Update iOS Video", "adm:vid_set:after_key_ios")],
+          [btnNeutral("▶️ Test / Preview Videos", "adm:vid_test")],
           [btnRed("❌ Back to Admin", "adm:home")],
         ],
       },
@@ -3229,7 +2879,7 @@ async function handleAdminCallback(
       cfg.botToken,
       chatId,
       msgId,
-      `🎬 <b>UPDATE VIDEO — ${esc(meta.label).toUpperCase()}</b>\n` +
+      `▶️ <b>UPDATE VIDEO — ${esc(meta.label).toUpperCase()}</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
         `<blockquote>Send either:\n` +
         `1. A Telegram channel post link (e.g. <code>https://t.me/filesdatabasehaibkl/4</code>)\n` +
@@ -3246,7 +2896,7 @@ async function handleAdminCallback(
       cfg.botToken,
       chatId,
       "how_to_buy",
-      `🎬 <b>PREVIEW: How to Buy (/start Video)</b>`,
+      `▶️ <b>PREVIEW: How to Buy (/start Video)</b>`,
     );
     const { androidSent } = await sendAfterKeySetupVideos(sql, cfg.botToken, chatId);
     if (!buyOk || !androidSent) {
@@ -3327,8 +2977,8 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           cfg.botToken,
           chatId,
           "how_to_buy",
-          `🎬 <b>How to Buy &amp; Unlock</b>\nWatch this quick guide to get started.`,
-          { inline_keyboard: [[btnGreen("🛒 Buy Keys Now", "menu:buy")]] },
+          `▶️ <b>How to Buy &amp; Unlock</b>\nWatch this quick guide to get started.`,
+          { inline_keyboard: [[btnGreen("🛍️ Buy Keys Now", "menu:buy")]] },
         );
         if (!sent) {
           await sendText(cfg.botToken, chatId, "⚠️ How to Buy video is currently unavailable.");
@@ -3348,7 +2998,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           cfg.botToken,
           chatId,
           msgId,
-          `✏️ <b>Custom Quantity</b>\n\n` +
+          `🔢 <b>Custom Quantity</b>\n\n` +
             `Send number of keys (<b>${cfg.bulkMin}–${cfg.bulkMax}</b>) · Rate: <b>${fmtInr(cfg.bulkPrice)}/key</b>`,
           { inline_keyboard: [[btnRed("❌ Cancel", "menu:bulk")]] },
         );
@@ -3371,7 +3021,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
             `🔑 <b>My Orders</b>\n\nNo orders yet. Tap <b>Buy Keys</b> to get started.`,
             {
               inline_keyboard: [
-                [btnGreen("🛒 Buy Keys", "menu:buy")],
+                [btnGreen("🛍️ Buy Keys", "menu:buy")],
                 [btnRed("❌ Back", "menu:home")],
               ],
             },
@@ -3789,7 +3439,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         `<i>All users who join and purchase through this link are tracked automatically under <b>${esc(cleanName)}</b>.</i>`,
       {
         inline_keyboard: [
-          [btnCopyBlue("📋 Copy Seller Link", shareUrl)],
+          [btnCopyBlue("📑 Copy Seller Link", shareUrl)],
           [
             btnBlue("📊 View Link Stats", `adm:link_view:${code}`),
             btnBlue("➕ Create Another", "adm:link_new"),
@@ -3838,14 +3488,14 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       `✅ <b>VIDEO UPDATED LIVE!</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
         `<blockquote>` +
-        `🎬 <b>Slot:</b> ${esc(meta.label)}\n` +
+        `▶️ <b>Slot:</b> ${esc(meta.label)}\n` +
         `🔗 <b>Source:</b> <code>${esc(refToSave.length > 60 ? `${refToSave.slice(0, 32)}...` : refToSave)}</code>\n` +
         `📡 <b>Status:</b> Saved to Neon DB &amp; active immediately` +
         `</blockquote>`,
       {
         inline_keyboard: [
-          [btnNeutral("🧪 Test / Preview Videos", "adm:vid_test")],
-          [btnBlue("🎬 Tutorial Videos", "adm:videos")],
+          [btnNeutral("▶️ Test / Preview Videos", "adm:vid_test")],
+          [btnBlue("▶️ Tutorial Videos", "adm:videos")],
           [btnRed("❌ Back to Admin", "adm:home")],
         ],
       },

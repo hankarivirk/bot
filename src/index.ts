@@ -4,7 +4,6 @@ import {
   clearTelegramWebhook,
   fetchTelegramUpdates,
   getBotConfig,
-  initCustomEmojiWhitelist,
   pollPendingBotOrders,
   processTelegramUpdate,
 } from "./lib/telegram-bot.js";
@@ -151,8 +150,6 @@ async function main(): Promise<void> {
   console.log(
     `[bot] Connected as @${hook.botUsername || "unknown"} (old webhook cleared=${hook.ok})`,
   );
-
-  await initCustomEmojiWhitelist(cfg.botToken);
 
   void runPaymentPollerLoop();
   await runTelegramUpdateLoop();
