@@ -280,7 +280,7 @@ export async function fetchPaytmOrderStatus(
 
     const isTxnSuccess = status === "TXN_SUCCESS" && orderMatches && midMatches;
     const amountSufficient =
-      Number.isFinite(paidAmount) && paidAmount > 0 && paidAmount >= expectedAmount - 0.01;
+      Number.isFinite(paidAmount) && paidAmount > 0 && paidAmount >= expectedAmount - 0.001;
     const underpaid =
       isTxnSuccess && Number.isFinite(paidAmount) && paidAmount > 0 && !amountSufficient;
 

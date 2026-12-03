@@ -1493,7 +1493,7 @@ function buildCheckoutCaption(
     `<blockquote expandable>` +
     `📱 <b>HOW TO PAY (TAP TO EXPAND)</b>\n` +
     `1. Scan this Paytm QR in <b>PhonePe, GPay, Paytm, FamPay</b>, or any UPI app.\n` +
-    `2. Manually enter exact <b>${fmtInr(amount)}</b> (kam ya zyada amount mat bharna).\n` +
+    `2. Manually enter <b>${fmtInr(amount)}</b> (kam amount mat bharna — kam pay karne par key nahi milegi).\n` +
     `3. Order ID <code>${orderId}</code> auto-linked hai — payment hote hi key automatically aa jayegi.\n` +
     `4. Paid already? Tap <b>🔄 Check Payment</b> below. Do NOT pay after expiry!` +
     `</blockquote>`
@@ -1815,6 +1815,7 @@ async function deliverOrder(
   txnId: string | null,
   verifiedBy: string,
   retryMode = false,
+  actualPaidAmount?: number,
 ): Promise<boolean> {
   const orderId = order.order_id;
 
@@ -1835,6 +1836,20 @@ async function deliverOrder(
     }
   }
 
+  const qty = Number(order.quantity) || 1;
+  const orderAmount = Number(order.amount) || 0;
+  const displayPaidAmount =
+    typeof actualPaidAmount === "number" &&
+    Number.isFinite(actualPaidAmount) &&
+    actualPaidAmount > orderAmount + 0.001
+      ? actualPaidAmount
+      : orderAmount;
+  const amount = orderAmount;
+  const paidDisplay =
+    displayPaidAmount > orderAmount + 0.001
+      ? `${fmtInr(displayPaidAmount)} <i>(Order ${fmtInr(orderAmount)})</i>`
+      : fmtInr(orderAmount);
+
   lastPaytmOrderCheckMap.delete(orderId);
   underpaidNotifiedOrders.delete(orderId);
   await deleteMsg(cfg.botToken, order.qr_chat_id, order.warn_msg_id);
@@ -1845,14 +1860,11 @@ async function deliverOrder(
     `✅ <b>Payment Confirmed</b>\n\n` +
       `<blockquote>` +
       `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-      `💳 <b>Paid:</b> <b>${fmtInr(Number(order.amount) || 0)}</b>\n` +
+      `💳 <b>Paid:</b> <b>${paidDisplay}</b>\n` +
       `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>` +
       `</blockquote>\n\n` +
       `🔑 <i>Your key has been delivered below — do not pay again.</i>`,
   );
-
-  const qty = Number(order.quantity) || 1;
-  const amount = Number(order.amount) || 0;
   const userId = order.user_id;
   const buyerTag = order.username ? `@${order.username}` : `ID:${userId}`;
 
@@ -1926,7 +1938,7 @@ async function deliverOrder(
       `🎉 <b>PAYMENT CONFIRMED!</b>\n\n` +
         `<blockquote>` +
         `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-        `💳 <b>Paid:</b> <b>${fmtInr(amount)}</b>\n` +
+        `💳 <b>Paid:</b> <b>${paidDisplay}</b>\n` +
         `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>\n\n` +
         `🔑 <b>Your Access Key:</b>\n` +
         `<code>${esc(singleKey)}</code>` +
@@ -1966,7 +1978,7 @@ async function deliverOrder(
         `<blockquote>` +
         `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
         `📦 <b>Quantity:</b> <b>${qty} Keys</b>\n` +
-        `💳 <b>Paid:</b> <b>${fmtInr(amount)}</b>\n` +
+        `💳 <b>Paid:</b> <b>${paidDisplay}</b>\n` +
         `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>` +
         `</blockquote>` +
         `${preview}\n\n` +
@@ -2009,7 +2021,7 @@ async function deliverOrder(
         `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
         `👤 <b>Buyer:</b> <code>${userId}</code> (${esc(buyerTag)})\n` +
         `📦 <b>Type:</b> ${qty > 1 ? "Bulk" : "Single"} (${qty} key${qty > 1 ? "s" : ""})\n` +
-        `💳 <b>Amount:</b> <b>${fmtInr(amount)}</b>\n` +
+        `💳 <b>Amount:</b> <b>${paidDisplay}</b>\n` +
         `🏷️ <b>Txn ID:</b> <code>${esc(txnId || "Manual")}</code>` +
         `${sellerLine}` +
         `</blockquote>`,
@@ -2029,8 +2041,38 @@ async function notifyUnderpaidOnce(
   if (underpaidNotifiedOrders.has(order.order_id)) return;
   underpaidNotifiedOrders.add(order.order_id);
 
-  const supportUrl = await getSupportUrl(sql, cfg);
+  // Close the order as `underpaid` atomically so ZERO key is delivered and poller stops hitting API!
+  try {
+    const closed = (await sql`
+      UPDATE public.bot_orders
+      SET
+        status = 'underpaid',
+        txn_id = COALESCE(${txnId}, txn_id)
+      WHERE order_id = ${order.order_id} AND status = 'pending'
+      RETURNING order_id
+    `) as { order_id: string }[];
+    if (closed.length === 0) return;
+  } catch {
+    return;
+  }
+
+  lastPaytmOrderCheckMap.delete(order.order_id);
+  userLastManualCheckMap.delete(`${order.user_id}:${order.order_id}`);
+  await deleteMsg(cfg.botToken, order.qr_chat_id, order.warn_msg_id);
+
   const expected = Number(order.amount) || 0;
+  await swapQrMessageWithStatusBanner(
+    cfg.botToken,
+    order,
+    "expired",
+    buildExpiredCaption(
+      order,
+      `Underpaid (${fmtInr(paidAmount)} / ${fmtInr(expected)}) — No Key Issued`,
+    ),
+    buildExpiredKb(order),
+  );
+
+  const supportUrl = await getSupportUrl(sql, cfg);
   const userKb: InlineKeyboard | undefined = supportUrl
     ? { inline_keyboard: [[btnUrl("💬 Contact Support", supportUrl)]] }
     : undefined;
@@ -2038,14 +2080,14 @@ async function notifyUnderpaidOnce(
   await sendText(
     cfg.botToken,
     order.user_id,
-    `⚠️ <b>Incomplete Amount Received</b>\n\n` +
+    `⚠️ <b>Incomplete Amount — No Key Delivered</b>\n\n` +
       `<blockquote>` +
       `🧾 <b>Order ID:</b> <code>${order.order_id}</code>\n` +
       `💳 <b>Required Amount:</b> <b>${fmtInr(expected)}</b>\n` +
       `💵 <b>Received Amount:</b> <b>${fmtInr(paidAmount)}</b>\n` +
       `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "—")}</code>` +
       `</blockquote>\n\n` +
-      `Key auto-deliver sirf exact amount (<b>${fmtInr(expected)}</b>) pay karne par hoti hai. Please contact Support with your Order ID.`,
+      `Kam amount pay karne par key deliver nahi hoti (at least <b>${fmtInr(expected)}</b> required). Please contact Support with your Order ID.`,
     userKb,
   );
 
@@ -2053,7 +2095,7 @@ async function notifyUnderpaidOnce(
     await sendText(
       cfg.botToken,
       adminId,
-      `⚠️ <b>UNDERPAID PAYTM ORDER</b>\n\n` +
+      `⚠️ <b>UNDERPAID PAYTM ORDER (NO KEY ISSUED)</b>\n\n` +
         `<blockquote>` +
         `🧾 <b>Order:</b> <code>${order.order_id}</code>\n` +
         `👤 <b>Buyer:</b> <code>${order.user_id}</code> (${order.username ? `@${esc(order.username)}` : "No username"})\n` +
@@ -2085,7 +2127,7 @@ async function checkSingleOrder(
     lastPaytmOrderCheckMap.set(order.order_id, Date.now());
     const st = await fetchPaytmOrderStatus(toPaytmConfig(cfg), order.order_id, Number(order.amount));
     if (st.paid) {
-      const delivered = await deliverOrder(sql, cfg, order, st.txnId, source);
+      const delivered = await deliverOrder(sql, cfg, order, st.txnId, source, false, st.paidAmount);
       return { paid: delivered, underpaid: false, paidAmount: st.paidAmount, respMsg: st.respMsg };
     }
     if (st.underpaid) {
@@ -2715,6 +2757,7 @@ async function handleAdminCallback(
         pending: "⏳",
         expired: "⌛",
         cancelled: "❌",
+        underpaid: "⚠️",
         delivery_failed: "🚨",
         generating: "⚡",
       };
@@ -3362,7 +3405,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         await answerCb(
           cfg.botToken,
           q.id,
-          `⚠️ Received ${fmtInr(chk.paidAmount)} instead of ${fmtInr(Number(order.amount))}. Contact support with Order ID.`,
+          `⚠️ Received ${fmtInr(chk.paidAmount)} (less than ${fmtInr(Number(order.amount))}). No key issued.`,
           true,
         );
       } else {
