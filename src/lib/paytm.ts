@@ -144,14 +144,20 @@ function readField(obj: Record<string, unknown>, keys: string[]): string {
   return "";
 }
 
+let lastApiActivityMs = 0;
+const WARM_PING_COOLDOWN_MS = 180_000; // At most 1 wake-up ping every 3 minutes
+
 /**
- * Non-blocking wake-up ping for Render free-tier Check API when an order QR is created,
- * so the API is already warm & responds instantly as soon as the buyer completes payment.
+ * Non-blocking wake-up ping for Render free-tier Check API when an order QR is created.
+ * Globally throttled (1 ping / 3 min) so multiple QR creations never spam the API!
  */
 export function warmPaytmCheckApi(cfg: PaytmConfig): void {
   if (!cfg.mid) return;
+  const now = Date.now();
+  if (now - lastApiActivityMs < WARM_PING_COOLDOWN_MS) return;
+  lastApiActivityMs = now;
   try {
-    const url = buildCheckApiUrl(cfg.checkApiUrl, cfg.mid, `WARM${Date.now()}`);
+    const url = buildCheckApiUrl(cfg.checkApiUrl, cfg.mid, `WARM${now}`);
     void fetch(url, {
       method: "GET",
       headers: { Accept: "application/json" },
@@ -222,6 +228,7 @@ export async function fetchPaytmOrderStatus(
       signal: AbortSignal.timeout(30_000),
     });
 
+    lastApiActivityMs = Date.now();
     const raw = await res.text();
     let json: Record<string, unknown> | null = null;
     try {

@@ -40,6 +40,7 @@ export type BotConfig = {
   websiteUrl: string;
   pollIntervalSec: number;
   orderCooldownSec: number;
+  checkCooldownSec: number;
   maxUnpaidPerDay: number;
   publicBaseUrl: string;
   localPort: number;
@@ -114,12 +115,16 @@ export function getBotConfig(): BotConfig {
     ),
   );
   const orderCooldownSec = Math.max(
-    0,
-    Math.min(600, Math.floor(Number(process.env["ORDER_COOLDOWN_SEC"] ?? "15") || 15)),
+    5,
+    Math.min(600, Math.floor(Number(process.env["ORDER_COOLDOWN_SEC"] ?? "20") || 20)),
+  );
+  const checkCooldownSec = Math.max(
+    3,
+    Math.min(60, Math.floor(Number(process.env["CHECK_COOLDOWN_SEC"] ?? "10") || 10)),
   );
   const maxUnpaidPerDay = Math.max(
     3,
-    Math.min(100, Math.floor(Number(process.env["MAX_UNPAID_PER_DAY"] ?? "15") || 15)),
+    Math.min(100, Math.floor(Number(process.env["MAX_UNPAID_PER_DAY"] ?? "12") || 12)),
   );
   const localPort = Number(process.env["PORT"] ?? "3000") || 3000;
   const shopName = (process.env["SHOP_NAME"] ?? "ZimbolaClux Store").trim() || "ZimbolaClux Store";
@@ -142,6 +147,7 @@ export function getBotConfig(): BotConfig {
     websiteUrl: (process.env["WEBSITE_URL"] ?? "https://zimbolaclux.shop").trim().replace(/\/+$/, ""),
     pollIntervalSec,
     orderCooldownSec,
+    checkCooldownSec,
     maxUnpaidPerDay,
     publicBaseUrl: resolvePublicBaseUrl(),
     localPort,
@@ -866,6 +872,53 @@ const lastPaytmOrderCheckMap = new Map<string, number>();
 const underpaidNotifiedOrders = new Set<string>();
 
 // ============================================================================
+// Anti-Spam Locks, Cooldowns & API Load Protection
+// ============================================================================
+// 1. Per-user mutex: blocks simultaneous QR generation when user rapid-taps Buy buttons
+const activeQrGenUsers = new Set<string>();
+// 2. Per-order mutex: blocks double-tap on Cancel button
+const activeCancelOrders = new Set<string>();
+// 3. Per-order in-flight API check deduplication (user tap + background poller share 1 API call!)
+type OrderCheckOutcome = {
+  paid: boolean;
+  underpaid: boolean;
+  paidAmount: number;
+  respMsg?: string;
+  error?: string;
+};
+const inFlightOrderChecks = new Map<string, Promise<OrderCheckOutcome>>();
+// 4. Per-user cooldown maps (prevent QR spam, Check Payment API spam, button flood & /start flood)
+const userLastQrAtMap = new Map<string, number>();
+const userLastManualCheckMap = new Map<string, number>();
+const userLastCbAtMap = new Map<string, number>();
+const userLastStartAtMap = new Map<string, number>();
+const userLastActiveNoticeMap = new Map<string, number>();
+
+const CALLBACK_DEBOUNCE_MS = 650;
+const START_COOLDOWN_MS = 3_000;
+let lastThrottlePruneMs = 0;
+
+function pruneAntiSpamMaps(nowMs: number): void {
+  if (nowMs - lastThrottlePruneMs < 300_000) return;
+  lastThrottlePruneMs = nowMs;
+  const maxAge = 3_600_000;
+  for (const m of [
+    userLastQrAtMap,
+    userLastManualCheckMap,
+    userLastCbAtMap,
+    userLastStartAtMap,
+    userLastActiveNoticeMap,
+    lastPaytmOrderCheckMap,
+  ]) {
+    if (m.size > 500) {
+      for (const [k, ts] of m) {
+        if (nowMs - ts > maxAge) m.delete(k);
+      }
+    }
+  }
+}
+
+// ============================================================================
 // Neon DB Helpers for Bot Users, Seller Links & Orders
 // ============================================================================
 type BotUserRow = {
@@ -1483,150 +1536,276 @@ async function sendPaymentQr(
   cfg: BotConfig,
   user: TgUser,
   requestedQty: number,
+  callbackQueryId?: string,
 ): Promise<void> {
+  const uid = String(user.id);
+  const nowMs = Date.now();
+  pruneAntiSpamMaps(nowMs);
+
+  const notifyBusyOrBlocked = async (
+    popupText: string,
+    chatFallbackText?: string,
+    replyToMsgId?: number | null,
+    kb?: InlineKeyboard,
+  ): Promise<void> => {
+    if (callbackQueryId) {
+      await answerCb(cfg.botToken, callbackQueryId, popupText, true);
+      return;
+    }
+    const lastNotice = userLastActiveNoticeMap.get(uid) ?? 0;
+    if (nowMs - lastNotice < 3_000) return;
+    userLastActiveNoticeMap.set(uid, nowMs);
+    await tgApi<TgMessage>(cfg.botToken, "sendMessage", {
+      chat_id: user.id,
+      text: chatFallbackText ?? popupText,
+      parse_mode: "HTML",
+      link_preview_options: { is_disabled: true },
+      ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId } } : {}),
+      ...(kb ? { reply_markup: kb } : {}),
+    });
+  };
+
   if (!isPaytmConfigured(cfg)) {
-    await sendText(
-      cfg.botToken,
-      user.id,
+    await notifyBusyOrBlocked(
+      "⚠️ Paytm gateway is not configured yet. Contact admin.",
       "⚠️ Paytm payment gateway is not configured yet. Please contact the administrator.",
     );
     return;
   }
 
-  let qty = Math.max(1, Math.min(cfg.bulkMax, Math.floor(requestedQty)));
-  const isBulk = qty > 1;
-  if (isBulk && qty < cfg.bulkMin) qty = cfg.bulkMin;
+  // 1. Atomic per-user lock: blocks rapid double-tap / spam BEFORE any async DB or API call!
+  if (activeQrGenUsers.has(uid)) {
+    if (callbackQueryId) {
+      await answerCb(cfg.botToken, callbackQueryId, "⏳ Generating your QR, please wait...");
+    }
+    return;
+  }
+  activeQrGenUsers.add(uid);
 
-  // Lightweight spam guard (keeps unpaid spam in check without annoying real buyers)
-  if (!isAdminUser(user.id, cfg)) {
-    const rateRows = (await sql`
-      SELECT
-        COUNT(*) FILTER (WHERE status IN ('expired', 'cancelled') AND created_at > now() - interval '24 hours')::int AS unpaid_24h,
-        MAX(created_at) FILTER (WHERE status IN ('expired', 'cancelled')) AS last_unpaid_at
-      FROM public.bot_orders
-      WHERE user_id = ${String(user.id)}::bigint
-    `) as { unpaid_24h: number; last_unpaid_at: string | null }[];
-    const r = rateRows[0];
-    if (r && Number(r.unpaid_24h) >= cfg.maxUnpaidPerDay) {
-      await sendText(
-        cfg.botToken,
-        user.id,
-        `⏳ Daily unpaid QR limit (${cfg.maxUnpaidPerDay}) reached. Please contact support or try again tomorrow.`,
-      );
+  try {
+    let qty = Math.max(1, Math.min(cfg.bulkMax, Math.floor(requestedQty)));
+    const isBulk = qty > 1;
+    if (isBulk && qty < cfg.bulkMin) qty = cfg.bulkMin;
+    const admin = isAdminUser(user.id, cfg);
+
+    // 2. Check if user ALREADY has an active non-expired pending QR — reuse it instead of spamming new QRs!
+    const existingPending = (await sql`
+      SELECT * FROM public.bot_orders
+      WHERE user_id = ${uid}::bigint AND status = 'pending'
+      ORDER BY created_at DESC
+      LIMIT 5
+    `) as BotOrderRow[];
+
+    let liveOrder: BotOrderRow | null = null;
+    const staleOrders: BotOrderRow[] = [];
+
+    for (const ord of existingPending) {
+      const fallbackExpMs = new Date(ord.created_at).getTime() + cfg.orderTimeoutMin * 60 * 1000;
+      const expMs = ord.expires_at ? new Date(ord.expires_at).getTime() : fallbackExpMs;
+      const remSec = Math.floor(((Number.isFinite(expMs) ? expMs : fallbackExpMs) - Date.now()) / 1000);
+      if (!liveOrder && remSec > 15) {
+        liveOrder = ord;
+      } else {
+        staleOrders.push(ord);
+      }
+    }
+
+    if (liveOrder) {
+      const expMs = liveOrder.expires_at
+        ? new Date(liveOrder.expires_at).getTime()
+        : new Date(liveOrder.created_at).getTime() + cfg.orderTimeoutMin * 60 * 1000;
+      const remMin = Math.max(1, Math.ceil((expMs - Date.now()) / 60_000));
+      const liveAmt = fmtInr(Number(liveOrder.amount));
+
+      if (callbackQueryId) {
+        await answerCb(
+          cfg.botToken,
+          callbackQueryId,
+          `⏳ Active QR already open (${liveAmt} · ${remMin}m left). Pay on that QR or tap ❌ Cancel first.`,
+          true,
+        );
+      } else {
+        const lastNotice = userLastActiveNoticeMap.get(uid) ?? 0;
+        if (Date.now() - lastNotice >= 3_000) {
+          userLastActiveNoticeMap.set(uid, Date.now());
+          await tgApi<TgMessage>(cfg.botToken, "sendMessage", {
+            chat_id: user.id,
+            text:
+              `⏳ <b>Active QR Already Open</b>\n\n` +
+              `<blockquote>` +
+              `🧾 <b>Order ID:</b> <code>${liveOrder.order_id}</code>\n` +
+              `💳 <b>Amount:</b> <b>${liveAmt}</b>\n` +
+              `⏳ <b>Valid For:</b> ~${remMin} min` +
+              `</blockquote>\n\n` +
+              `Please pay on the QR above or tap <b>❌ Cancel Active QR</b> first.`,
+            parse_mode: "HTML",
+            ...(liveOrder.qr_msg_id
+              ? { reply_parameters: { message_id: Number(liveOrder.qr_msg_id) } }
+              : {}),
+            reply_markup: {
+              inline_keyboard: [[btnRed("❌ Cancel Active QR", `cancel:${liveOrder.order_id}`)]],
+            },
+          });
+        }
+      }
       return;
     }
-    if (r?.last_unpaid_at && cfg.orderCooldownSec > 0) {
-      const elapsedSec = Math.floor((Date.now() - new Date(r.last_unpaid_at).getTime()) / 1000);
-      if (elapsedSec >= 0 && elapsedSec < cfg.orderCooldownSec) {
-        await sendText(
-          cfg.botToken,
-          user.id,
-          `⏳ Please wait <b>${cfg.orderCooldownSec - elapsedSec}s</b> before generating a new QR code.`,
+
+    // 3. Anti-spam cooldown + daily unpaid cap (for non-admin users)
+    if (!admin) {
+      const lastQrMemMs = userLastQrAtMap.get(uid) ?? 0;
+      const memElapsedSec = Math.floor((Date.now() - lastQrMemMs) / 1000);
+      if (lastQrMemMs > 0 && memElapsedSec >= 0 && memElapsedSec < cfg.orderCooldownSec) {
+        const waitSec = cfg.orderCooldownSec - memElapsedSec;
+        await notifyBusyOrBlocked(
+          `⏳ Please wait ${waitSec}s before generating a new QR.`,
+          `⏳ Please wait <b>${waitSec}s</b> before generating a new QR code.`,
         );
         return;
       }
+
+      const rateRows = (await sql`
+        SELECT
+          COUNT(*) FILTER (WHERE status IN ('expired', 'cancelled') AND created_at > now() - interval '24 hours')::int AS unpaid_24h,
+          MAX(created_at) AS last_order_at
+        FROM public.bot_orders
+        WHERE user_id = ${uid}::bigint
+      `) as { unpaid_24h: number; last_order_at: string | null }[];
+      const r = rateRows[0];
+
+      if (r && Number(r.unpaid_24h) >= cfg.maxUnpaidPerDay) {
+        await notifyBusyOrBlocked(
+          `⏳ Daily unpaid QR limit (${cfg.maxUnpaidPerDay}) reached. Try again tomorrow or contact Support.`,
+          `⏳ Daily unpaid QR limit (${cfg.maxUnpaidPerDay}) reached. Please contact support or try again tomorrow.`,
+        );
+        return;
+      }
+
+      if (r?.last_order_at && cfg.orderCooldownSec > 0) {
+        const elapsedSec = Math.floor((Date.now() - new Date(r.last_order_at).getTime()) / 1000);
+        if (elapsedSec >= 0 && elapsedSec < cfg.orderCooldownSec) {
+          const waitSec = cfg.orderCooldownSec - elapsedSec;
+          userLastQrAtMap.set(uid, new Date(r.last_order_at).getTime());
+          await notifyBusyOrBlocked(
+            `⏳ Please wait ${waitSec}s before generating a new QR.`,
+            `⏳ Please wait <b>${waitSec}s</b> before generating a new QR code.`,
+          );
+          return;
+        }
+      }
     }
-  }
 
-  const unitPrice = isBulk ? cfg.bulkPrice : cfg.singlePrice;
-  const amount = Math.round(unitPrice * qty * 100) / 100;
-  const orderType = isBulk ? "bulk" : "single";
+    // Acknowledge button tap cleanly before generating QR
+    if (callbackQueryId) {
+      await answerCb(cfg.botToken, callbackQueryId, "⚡ Generating your QR...");
+    }
 
-  // Cancel any older pending order and swap its QR photo to Expired so user never scans an old QR
-  const oldOrders = (await sql`
-    UPDATE public.bot_orders
-    SET status = 'cancelled'
-    WHERE user_id = ${String(user.id)}::bigint AND status = 'pending'
-    RETURNING *
-  `) as BotOrderRow[];
+    // Expire any stale (already past-expiry) pending rows cleanly before creating new QR
+    for (const old of staleOrders) {
+      const updated = (await sql`
+        UPDATE public.bot_orders
+        SET status = 'expired'
+        WHERE order_id = ${old.order_id} AND status = 'pending'
+        RETURNING order_id
+      `) as { order_id: string }[];
+      if (updated.length > 0) {
+        lastPaytmOrderCheckMap.delete(old.order_id);
+        underpaidNotifiedOrders.delete(old.order_id);
+        await deleteMsg(cfg.botToken, old.qr_chat_id, old.warn_msg_id);
+        await swapQrMessageWithStatusBanner(
+          cfg.botToken,
+          old,
+          "expired",
+          buildExpiredCaption(old, `${cfg.orderTimeoutMin}-Min Timer Ended`),
+          buildExpiredKb(old),
+        );
+      }
+    }
 
-  for (const old of oldOrders) {
-    lastPaytmOrderCheckMap.delete(old.order_id);
-    underpaidNotifiedOrders.delete(old.order_id);
-    await deleteMsg(cfg.botToken, old.qr_chat_id, old.warn_msg_id);
-    await swapQrMessageWithStatusBanner(
-      cfg.botToken,
-      old,
-      "expired",
-      buildExpiredCaption(old, "Replaced by New Order"),
-      buildExpiredKb(old),
+    const unitPrice = isBulk ? cfg.bulkPrice : cfg.singlePrice;
+    const amount = Math.round(unitPrice * qty * 100) / 100;
+    const orderType = isBulk ? "bulk" : "single";
+
+    const userRows = (await sql`
+      SELECT ref_code FROM public.bot_users WHERE user_id = ${uid}::bigint LIMIT 1
+    `) as { ref_code: string | null }[];
+    const refCode = userRows[0]?.ref_code ?? null;
+
+    const orderId = newOrderId();
+    const expiresAt = new Date(Date.now() + cfg.orderTimeoutMin * 60 * 1000);
+
+    const paytmCfg = toPaytmConfig(cfg);
+    warmPaytmCheckApi(paytmCfg);
+    const qrRes = await createPaytmOrderQr(paytmCfg, { orderId, amount });
+    if (!qrRes.ok || !qrRes.qrPng || !qrRes.upiUri) {
+      console.error("[bot] Paytm QR generation failed:", orderId, qrRes.error);
+      await sendText(
+        cfg.botToken,
+        user.id,
+        `⚠️ Could not generate Paytm QR right now. Please try again.\n<i>Ref: ${esc(qrRes.error || "QR Error")}</i>`,
+      );
+      return;
+    }
+
+    const remainingSec = Math.max(60, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
+    const caption = buildCheckoutCaption(
+      cfg,
+      orderId,
+      qty,
+      unitPrice,
+      amount,
+      expiresAt,
+      remainingSec,
     );
-  }
+    const qrKb = buildActiveOrderKb(orderId);
 
-  const userRows = (await sql`
-    SELECT ref_code FROM public.bot_users WHERE user_id = ${String(user.id)}::bigint LIMIT 1
-  `) as { ref_code: string | null }[];
-  const refCode = userRows[0]?.ref_code ?? null;
-
-  const orderId = newOrderId();
-  const expiresAt = new Date(Date.now() + cfg.orderTimeoutMin * 60 * 1000);
-
-  const paytmCfg = toPaytmConfig(cfg);
-  warmPaytmCheckApi(paytmCfg);
-  const qrRes = await createPaytmOrderQr(paytmCfg, { orderId, amount });
-  if (!qrRes.ok || !qrRes.qrPng || !qrRes.upiUri) {
-    console.error("[bot] Paytm QR generation failed:", orderId, qrRes.error);
-    await sendText(
-      cfg.botToken,
-      user.id,
-      `⚠️ Could not generate Paytm QR right now. Please try again.\n<i>Ref: ${esc(qrRes.error || "QR Error")}</i>`,
-    );
-    return;
-  }
-
-  const remainingSec = Math.max(60, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
-  const caption = buildCheckoutCaption(
-    cfg,
-    orderId,
-    qty,
-    unitPrice,
-    amount,
-    expiresAt,
-    remainingSec,
-  );
-  const qrKb = buildActiveOrderKb(orderId);
-
-  const sent = await sendPhotoBuffer(
-    cfg.botToken,
-    user.id,
-    qrRes.qrPng,
-    `Paytm_QR_${orderId}.png`,
-    caption,
-    qrKb,
-  );
-
-  if (!sent) {
-    await sendText(
+    const sent = await sendPhotoBuffer(
       cfg.botToken,
       user.id,
-      "⚠️ Could not send QR image to Telegram. Please tap Buy Keys again.",
+      qrRes.qrPng,
+      `Paytm_QR_${orderId}.png`,
+      caption,
+      qrKb,
     );
-    return;
-  }
 
-  await sql`
-    INSERT INTO public.bot_orders (
-      order_id, user_id, username, quantity, unit_price, amount,
-      order_type, ref_code, status, qr_chat_id, qr_msg_id,
-      upi_uri, expires_at, qr_is_photo
-    )
-    VALUES (
-      ${orderId},
-      ${String(user.id)}::bigint,
-      ${user.username ?? null},
-      ${qty},
-      ${unitPrice},
-      ${amount},
-      ${orderType},
-      ${refCode},
-      'pending',
-      ${String(sent.chat.id)}::bigint,
-      ${String(sent.message_id)}::bigint,
-      ${qrRes.upiUri},
-      ${expiresAt.toISOString()}::timestamptz,
-      true
-    )
-  `;
+    if (!sent) {
+      await sendText(
+        cfg.botToken,
+        user.id,
+        "⚠️ Could not send QR image to Telegram. Please tap Buy Keys again.",
+      );
+      return;
+    }
+
+    // Record successful QR creation timestamp for instant in-memory cooldown enforcement
+    userLastQrAtMap.set(uid, Date.now());
+
+    await sql`
+      INSERT INTO public.bot_orders (
+        order_id, user_id, username, quantity, unit_price, amount,
+        order_type, ref_code, status, qr_chat_id, qr_msg_id,
+        upi_uri, expires_at, qr_is_photo
+      )
+      VALUES (
+        ${orderId},
+        ${uid}::bigint,
+        ${user.username ?? null},
+        ${qty},
+        ${unitPrice},
+        ${amount},
+        ${orderType},
+        ${refCode},
+        'pending',
+        ${String(sent.chat.id)}::bigint,
+        ${String(sent.message_id)}::bigint,
+        ${qrRes.upiUri},
+        ${expiresAt.toISOString()}::timestamptz,
+        true
+      )
+    `;
+  } finally {
+    activeQrGenUsers.delete(uid);
+  }
 }
 
 async function deliverOrder(
@@ -1891,26 +2070,41 @@ async function checkSingleOrder(
   cfg: BotConfig,
   order: BotOrderRow,
   source = "paytm-auto",
-): Promise<{ paid: boolean; underpaid: boolean; paidAmount: number; respMsg?: string; error?: string }> {
+): Promise<OrderCheckOutcome> {
   if (!isPaytmConfigured(cfg)) {
     return { paid: false, underpaid: false, paidAmount: 0, error: "Paytm not configured" };
   }
-  const st = await fetchPaytmOrderStatus(toPaytmConfig(cfg), order.order_id, Number(order.amount));
-  if (st.paid) {
-    const delivered = await deliverOrder(sql, cfg, order, st.txnId, source);
-    return { paid: delivered, underpaid: false, paidAmount: st.paidAmount, respMsg: st.respMsg };
+
+  // Deduplicate concurrent checks for the same order (poller + user button tap share 1 API call!)
+  const existing = inFlightOrderChecks.get(order.order_id);
+  if (existing) {
+    return existing;
   }
-  if (st.underpaid) {
-    await notifyUnderpaidOnce(sql, cfg, order, st.paidAmount, st.txnId);
-    return { paid: false, underpaid: true, paidAmount: st.paidAmount, respMsg: st.respMsg };
-  }
-  return {
-    paid: false,
-    underpaid: false,
-    paidAmount: st.paidAmount,
-    ...(st.respMsg ? { respMsg: st.respMsg } : {}),
-    ...(st.ok ? {} : { error: st.respMsg || st.status }),
-  };
+
+  const run = (async (): Promise<OrderCheckOutcome> => {
+    lastPaytmOrderCheckMap.set(order.order_id, Date.now());
+    const st = await fetchPaytmOrderStatus(toPaytmConfig(cfg), order.order_id, Number(order.amount));
+    if (st.paid) {
+      const delivered = await deliverOrder(sql, cfg, order, st.txnId, source);
+      return { paid: delivered, underpaid: false, paidAmount: st.paidAmount, respMsg: st.respMsg };
+    }
+    if (st.underpaid) {
+      await notifyUnderpaidOnce(sql, cfg, order, st.paidAmount, st.txnId);
+      return { paid: false, underpaid: true, paidAmount: st.paidAmount, respMsg: st.respMsg };
+    }
+    return {
+      paid: false,
+      underpaid: false,
+      paidAmount: st.paidAmount,
+      ...(st.respMsg ? { respMsg: st.respMsg } : {}),
+      ...(st.ok ? {} : { error: st.respMsg || st.status }),
+    };
+  })().finally(() => {
+    inFlightOrderChecks.delete(order.order_id);
+  });
+
+  inFlightOrderChecks.set(order.order_id, run);
+  return run;
 }
 
 async function sendExpiryCountdownWarning(
@@ -2767,6 +2961,7 @@ async function handleAdminCallback(
         `📱 <b>Paytm UPI:</b> <code>${esc(cfg.paytmUpi || "Not Set")}</code>\n` +
         `🔗 <b>Check API:</b> <code>${esc(cfg.paytmCheckApi)}</code>\n` +
         `⏳ <b>QR Expiry:</b> ${cfg.orderTimeoutMin}m · <b>Auto-Poll:</b> every ${cfg.pollIntervalSec}s\n` +
+        `🛡️ <b>Anti-Spam:</b> 1 Active QR · ${cfg.orderCooldownSec}s QR CD · ${cfg.checkCooldownSec}s Check CD\n` +
         `⚡ <b>Single Price:</b> ${fmtInr(cfg.singlePrice)}\n` +
         `💎 <b>Bulk Price:</b> ${fmtInr(cfg.bulkPrice)} (Min ${cfg.bulkMin} · Max ${cfg.bulkMax})\n` +
         `🛡️ <b>Key Validity:</b> ${cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} days`}` +
@@ -2940,6 +3135,18 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       return;
     }
 
+    // Per-user button flood debounce (ignores rapid mashing < 650ms on non-admin taps)
+    if (!isAdminUser(user.id, cfg)) {
+      const cbUid = String(user.id);
+      const cbNow = Date.now();
+      const prevCb = userLastCbAtMap.get(cbUid) ?? 0;
+      if (cbNow - prevCb < CALLBACK_DEBOUNCE_MS) {
+        await answerCb(cfg.botToken, q.id);
+        return;
+      }
+      userLastCbAtMap.set(cbUid, cbNow);
+    }
+
     await setBotUserState(sql, user.id, null, null);
 
     if (data.startsWith("menu:")) {
@@ -3073,8 +3280,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
 
     if (data.startsWith("buy:")) {
       const qty = Math.max(1, Number(data.slice(4)) || 1);
-      await answerCb(cfg.botToken, q.id);
-      await sendPaymentQr(sql, cfg, user, qty);
+      await sendPaymentQr(sql, cfg, user, qty, q.id);
       return;
     }
 
@@ -3117,6 +3323,24 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
 
     if (data.startsWith("chk:")) {
       const orderId = data.slice(4);
+      const chkKey = `${user.id}:${orderId}`;
+      const nowMs = Date.now();
+
+      // Anti-spam cooldown on manual Check Payment button (stops Render API flooding!)
+      if (!isAdminUser(user.id, cfg)) {
+        const lastManual = userLastManualCheckMap.get(chkKey) ?? 0;
+        const elapsedSec = Math.floor((nowMs - lastManual) / 1000);
+        if (lastManual > 0 && elapsedSec >= 0 && elapsedSec < cfg.checkCooldownSec) {
+          await answerCb(
+            cfg.botToken,
+            q.id,
+            `⏳ Please wait ${cfg.checkCooldownSec - elapsedSec}s before checking again. Payments also verify automatically!`,
+            true,
+          );
+          return;
+        }
+      }
+
       const rows = (await sql`
         SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
       `) as BotOrderRow[];
@@ -3129,6 +3353,8 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         await answerCb(cfg.botToken, q.id, `Order status: ${order.status}`, true);
         return;
       }
+
+      userLastManualCheckMap.set(chkKey, nowMs);
       const chk = await checkSingleOrder(sql, cfg, order, "paytm-user-check");
       if (chk.paid) {
         await answerCb(cfg.botToken, q.id, "✅ Payment verified! Delivering your key...");
@@ -3153,33 +3379,46 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
 
     if (data.startsWith("cancel:")) {
       const orderId = data.slice(7);
-      const cancelled = (await sql`
-        UPDATE public.bot_orders
-        SET status = 'cancelled'
-        WHERE order_id = ${orderId}
-          AND user_id = ${String(user.id)}::bigint
-          AND status = 'pending'
-        RETURNING *
-      `) as BotOrderRow[];
-      await answerCb(
-        cfg.botToken,
-        q.id,
-        cancelled.length > 0 ? "❌ Order cancelled" : "Order already closed",
-      );
-      const ord = cancelled[0];
-      if (ord) {
-        lastPaytmOrderCheckMap.delete(ord.order_id);
-        underpaidNotifiedOrders.delete(ord.order_id);
-        await deleteMsg(cfg.botToken, ord.qr_chat_id, ord.warn_msg_id);
-        await swapQrMessageWithStatusBanner(
+      if (activeCancelOrders.has(orderId)) {
+        await answerCb(cfg.botToken, q.id, "Cancelling order...");
+        return;
+      }
+      activeCancelOrders.add(orderId);
+      try {
+        const cancelled = (await sql`
+          UPDATE public.bot_orders
+          SET status = 'cancelled'
+          WHERE order_id = ${orderId}
+            AND user_id = ${String(user.id)}::bigint
+            AND status = 'pending'
+          RETURNING *
+        `) as BotOrderRow[];
+        await answerCb(
           cfg.botToken,
-          ord,
-          "expired",
-          buildExpiredCaption(ord, "Cancelled by User"),
-          buildExpiredKb(ord),
+          q.id,
+          cancelled.length > 0 ? "❌ Order cancelled" : "Order already closed",
         );
-      } else {
-        await deleteMsg(cfg.botToken, chatId, msgId ?? null);
+        const ord = cancelled[0];
+        if (ord) {
+          lastPaytmOrderCheckMap.delete(ord.order_id);
+          underpaidNotifiedOrders.delete(ord.order_id);
+          userLastManualCheckMap.delete(`${user.id}:${ord.order_id}`);
+          await deleteMsg(cfg.botToken, ord.qr_chat_id, ord.warn_msg_id);
+          await swapQrMessageWithStatusBanner(
+            cfg.botToken,
+            ord,
+            "expired",
+            buildExpiredCaption(ord, "Cancelled by User"),
+            buildExpiredKb(ord),
+          );
+          if (msgId && String(msgId) !== String(ord.qr_msg_id ?? "")) {
+            await deleteMsg(cfg.botToken, chatId, msgId);
+          }
+        } else {
+          await deleteMsg(cfg.botToken, chatId, msgId ?? null);
+        }
+      } finally {
+        activeCancelOrders.delete(orderId);
       }
       return;
     }
@@ -3200,6 +3439,15 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
     const cmd = rawCmd.split("@")[0]!.toLowerCase();
 
     if (cmd === "/start") {
+      const startUid = String(user.id);
+      const startNow = Date.now();
+      if (!isAdminUser(user.id, cfg)) {
+        const prevStart = userLastStartAtMap.get(startUid) ?? 0;
+        if (startNow - prevStart < START_COOLDOWN_MS) {
+          return;
+        }
+        userLastStartAtMap.set(startUid, startNow);
+      }
       const { refCode, intent } = parseStartArg(args[0] ?? "", cfg);
       await upsertBotUser(sql, user, refCode);
       await setBotUserState(sql, user.id, null, null);
