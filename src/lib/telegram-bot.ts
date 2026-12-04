@@ -974,28 +974,45 @@ async function sendTutorialVideo(
   return false;
 }
 
-function afterKeyAndroidCaption(hasIosVideo: boolean): string {
-  const iosNote = hasIosVideo ? "" : "\n<i>(iOS guide coming soon)</i>";
+function formatWebsiteHost(websiteUrl: string): string {
+  return (websiteUrl || "https://zimbolaclux.shop").replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
+
+function afterKeyAndroidCaption(websiteUrl = "https://zimbolaclux.shop"): string {
+  const host = formatWebsiteHost(websiteUrl);
   return (
     `🤖 <b>Android Setup Guide</b>\n\n` +
-    `1. Open <b>zimbolaclux.shop</b> in Chrome\n` +
+    `<blockquote>` +
+    `1. Open <a href="${esc(websiteUrl)}"><b>${esc(host)}</b></a> in Chrome\n` +
     `2. Tap ⋮ → <b>Add to Home Screen</b>\n` +
     `3. Open app, paste your key &amp; tap <b>Unlock</b>` +
-    iosNote
+    `</blockquote>`
   );
 }
 
-function afterKeyIosCaption(): string {
-  return `📱 <b>iOS Setup Guide</b>\nWatch this quick video to install &amp; unlock your key on iPhone.`;
+function afterKeyIosCaption(websiteUrl = "https://zimbolaclux.shop"): string {
+  const host = formatWebsiteHost(websiteUrl);
+  return (
+    `📱 <b>iOS Setup Guide (iPhone)</b>\n\n` +
+    `<blockquote>` +
+    `1. Open <a href="${esc(websiteUrl)}"><b>${esc(host)}</b></a> in Safari\n` +
+    `2. Tap Share (⬆️) → <b>Add to Home Screen</b>\n` +
+    `3. Open app, paste your key &amp; tap <b>Unlock</b>` +
+    `</blockquote>`
+  );
 }
 
 async function sendAfterKeySetupVideos(
   sql: NeonQueryFunction<false, false>,
   botToken: string,
   chatId: number | string,
+  websiteUrl = "https://zimbolaclux.shop",
 ): Promise<{ androidSent: boolean; iosSent: boolean }> {
   let androidSent = false;
   let iosSent = false;
+  const openSiteKb: InlineKeyboard = {
+    inline_keyboard: [[btnUrl("🌐 Open Website", websiteUrl, "primary")]],
+  };
   try {
     const iosRef = await getVideoRef(sql, "after_key_ios");
     const hasIos = Boolean(parseVideoRef(iosRef));
@@ -1005,7 +1022,8 @@ async function sendAfterKeySetupVideos(
       botToken,
       chatId,
       "after_key_android",
-      afterKeyAndroidCaption(hasIos),
+      afterKeyAndroidCaption(websiteUrl),
+      openSiteKb,
     );
 
     if (hasIos) {
@@ -1014,7 +1032,8 @@ async function sendAfterKeySetupVideos(
         botToken,
         chatId,
         "after_key_ios",
-        afterKeyIosCaption(),
+        afterKeyIosCaption(websiteUrl),
+        openSiteKb,
       );
     }
   } catch (err) {
@@ -2117,11 +2136,16 @@ async function deliverOrder(
     WHERE order_id = ${orderId}
   `;
 
+  const siteUrl = cfg.websiteUrl;
+  const siteHost = formatWebsiteHost(siteUrl);
+
   if (qty === 1) {
     const singleKey = keys[0] ?? "";
     const singleKb: InlineKeyboard = {
       inline_keyboard: [
         [btnCopyBlue("📑 Copy Access Key", singleKey)],
+        [btnUrl("🌐 Open Website", siteUrl, "primary")],
+        [btnGreen("🤖 Android Video", "menu:vid_android"), btnBlue("📱 iOS Video", "menu:vid_ios")],
         [btnGreen("🛍️ Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
       ],
     };
@@ -2135,14 +2159,15 @@ async function deliverOrder(
         `💳 <b>Paid:</b> <b>${paidDisplay}</b>\n` +
         `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>\n\n` +
         `🔑 <b>Your Access Key:</b>\n` +
-        `<code>${esc(singleKey)}</code>` +
+        `<code>${esc(singleKey)}</code>\n` +
+        `🌐 <b>Website:</b> <a href="${esc(siteUrl)}">${esc(siteHost)}</a>` +
         `</blockquote>\n\n` +
         `<blockquote expandable>` +
         `🛡️ <b>HOW TO ACTIVATE (TAP TO EXPAND)</b>\n` +
         `1. Tap <b>📑 Copy Access Key</b> below.\n` +
-        `2. Open <b>${esc(cfg.websiteUrl.replace(/^https?:\/\//i, ""))}</b> &amp; paste your key.\n` +
+        `2. Tap <b>🌐 Open Website</b> (<a href="${esc(siteUrl)}">${esc(siteHost)}</a>) &amp; paste your key.\n` +
         `3. Tap <b>Unlock</b> — 1 key works on 1 device only.\n` +
-        `4. Past keys stay saved anytime under <b>🔑 My Orders</b>.` +
+        `4. Need setup help? Tap <b>🤖 Android Video</b> or <b>📱 iOS Video</b> below!` +
         `</blockquote>`,
       singleKb,
       CELEBRATION_EFFECT_ID,
@@ -2161,6 +2186,8 @@ async function deliverOrder(
     const bulkKb: InlineKeyboard = {
       inline_keyboard: [
         [btnBlue(`📄 Download ${qty} Keys (.txt)`, `dl:${orderId}`)],
+        [btnUrl("🌐 Open Website", siteUrl, "primary")],
+        [btnGreen("🤖 Android Video", "menu:vid_android"), btnBlue("📱 iOS Video", "menu:vid_ios")],
         [btnGreen("🛍️ Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
       ],
     };
@@ -2173,16 +2200,18 @@ async function deliverOrder(
         `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
         `📦 <b>Quantity:</b> <b>${qty} Keys</b>\n` +
         `💳 <b>Paid:</b> <b>${paidDisplay}</b>\n` +
-        `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>` +
+        `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>\n` +
+        `🌐 <b>Website:</b> <a href="${esc(siteUrl)}">${esc(siteHost)}</a>` +
         `</blockquote>` +
         `${preview}\n\n` +
-        `📄 <i>All ${qty} keys are also attached below as a clean <code>.txt</code> file.</i>`,
+        `📄 <i>All ${qty} keys are attached below. Tap <b>🤖 Android Video</b> or <b>📱 iOS Video</b> for setup guide.</i>`,
       bulkKb,
       CELEBRATION_EFFECT_ID,
     );
 
     const txtContent =
       `${cfg.shopName} — Bulk Access Keys\n` +
+      `Website: ${siteUrl}\n` +
       `Order ID: ${orderId}\n` +
       `Quantity: ${qty} Keys\n` +
       `Generated: ${fmtDate(new Date())}\n` +
@@ -2195,12 +2224,9 @@ async function deliverOrder(
       userId,
       txtContent,
       `Bulk_Keys_${orderId}.txt`,
-      `📦 <b>${qty} Access Keys</b> · Order <code>${orderId}</code>`,
+      `📦 <b>${qty} Access Keys</b> · Order <code>${orderId}</code>\n🌐 <a href="${esc(siteUrl)}">${esc(siteHost)}</a>`,
     );
   }
-
-  // Send After-Key Setup Video (For Android right now; iOS auto-sends too once added in Admin Panel)
-  await sendAfterKeySetupVideos(sql, cfg.botToken, userId);
 
   const sellerLine = sellerName
     ? `\n🔗 <b>Seller Link:</b> ${esc(sellerName)} (<code>${esc(order.ref_code)}</code>)`
@@ -3336,7 +3362,7 @@ async function handleAdminCallback(
       "how_to_buy",
       `▶️ <b>PREVIEW: How to Buy (/start Video)</b>`,
     );
-    const { androidSent } = await sendAfterKeySetupVideos(sql, cfg.botToken, chatId);
+    const { androidSent } = await sendAfterKeySetupVideos(sql, cfg.botToken, chatId, cfg.websiteUrl);
     if (!buyOk || !androidSent) {
       await sendText(
         cfg.botToken,
@@ -3728,6 +3754,52 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         return;
       }
 
+      if (action === "vid_android") {
+        const openSiteKb: InlineKeyboard = {
+          inline_keyboard: [[btnUrl("🌐 Open Website", cfg.websiteUrl, "primary")]],
+        };
+        const sent = await sendTutorialVideo(
+          sql,
+          cfg.botToken,
+          chatId,
+          "after_key_android",
+          afterKeyAndroidCaption(cfg.websiteUrl),
+          openSiteKb,
+        );
+        if (!sent) {
+          await sendText(
+            cfg.botToken,
+            chatId,
+            `${afterKeyAndroidCaption(cfg.websiteUrl)}\n\n<i>⚠️ Android tutorial video is temporarily unavailable — follow the quick steps above.</i>`,
+            openSiteKb,
+          );
+        }
+        return;
+      }
+
+      if (action === "vid_ios") {
+        const openSiteKb: InlineKeyboard = {
+          inline_keyboard: [[btnUrl("🌐 Open Website", cfg.websiteUrl, "primary")]],
+        };
+        const sent = await sendTutorialVideo(
+          sql,
+          cfg.botToken,
+          chatId,
+          "after_key_ios",
+          afterKeyIosCaption(cfg.websiteUrl),
+          openSiteKb,
+        );
+        if (!sent) {
+          await sendText(
+            cfg.botToken,
+            chatId,
+            `${afterKeyIosCaption(cfg.websiteUrl)}\n\n<i>⏳ iOS setup video is coming soon — you can already use the Safari steps above!</i>`,
+            openSiteKb,
+          );
+        }
+        return;
+      }
+
       if (action === "bulk") {
         const { text, kb } = bulkMenuUi(cfg);
         await editOrSend(cfg.botToken, chatId, msgId, text, kb);
@@ -3794,6 +3866,12 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
             ]);
           }
         }
+        const siteHost = formatWebsiteHost(cfg.websiteUrl);
+        kbRows.push([btnUrl("🌐 Open Website", cfg.websiteUrl, "primary")]);
+        kbRows.push([
+          btnGreen("🤖 Android Video", "menu:vid_android"),
+          btnBlue("📱 iOS Video", "menu:vid_ios"),
+        ]);
         kbRows.push([btnRed("❌ Back", "menu:home")]);
 
         const body =
@@ -3805,7 +3883,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           cfg.botToken,
           chatId,
           msgId,
-          `🔑 <b>My Orders (${rows.length})</b>\n\n${body}`,
+          `🔑 <b>My Orders (${rows.length})</b>\n🌐 <a href="${esc(cfg.websiteUrl)}">${esc(siteHost)}</a>\n\n${body}`,
           { inline_keyboard: kbRows },
         );
         return;
@@ -3839,8 +3917,10 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         return;
       }
       await answerCb(cfg.botToken, q.id, "📄 Sending key file...");
+      const siteHost = formatWebsiteHost(cfg.websiteUrl);
       const txt =
         `${cfg.shopName} — Access Keys\n` +
+        `Website: ${cfg.websiteUrl}\n` +
         `Order ID: ${orderId}\n` +
         `Quantity: ${keys.length}\n` +
         `${"=".repeat(38)}\n\n` +
@@ -3851,7 +3931,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         user.id,
         txt,
         `Keys_${orderId}.txt`,
-        `🔑 <b>${keys.length} Access Keys</b> · Order <code>${orderId}</code>`,
+        `🔑 <b>${keys.length} Access Keys</b> · Order <code>${orderId}</code>\n🌐 <a href="${esc(cfg.websiteUrl)}">${esc(siteHost)}</a>`,
       );
       return;
     }
