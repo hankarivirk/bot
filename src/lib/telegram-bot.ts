@@ -2159,9 +2159,11 @@ async function deliverOrder(
         `🌐 <a href="${esc(siteUrl)}">${esc(siteHost)}</a>` +
         `</blockquote>\n\n` +
         `<blockquote expandable>` +
-        `🛡️ <b>How to Use</b>\n` +
-        `1. Copy key &amp; open <a href="${esc(siteUrl)}">${esc(siteHost)}</a>\n` +
-        `2. Paste key &amp; tap <b>Unlock</b> (1 device only)` +
+        `🛡️ <b>HOW TO ACTIVATE (TAP TO EXPAND)</b>\n` +
+        `1. Tap <b>📑 Copy Access Key</b> below.\n` +
+        `2. Tap <b>🌐 Open Website</b> (<a href="${esc(siteUrl)}">${esc(siteHost)}</a>) &amp; paste your key.\n` +
+        `3. Tap <b>Unlock</b> — 1 key works on 1 device only.\n` +
+        `4. Need setup help? Tap <b>🤖 Android Video</b> or <b>📱 iOS Video</b> below!` +
         `</blockquote>`,
       singleKb,
       CELEBRATION_EFFECT_ID,
@@ -2194,7 +2196,14 @@ async function deliverOrder(
         `📦 <b>Keys:</b> ${qty} Keys\n` +
         `🌐 <a href="${esc(siteUrl)}">${esc(siteHost)}</a>` +
         `</blockquote>` +
-        `${preview}`,
+        `${preview}\n\n` +
+        `<blockquote expandable>` +
+        `🛡️ <b>HOW TO ACTIVATE (TAP TO EXPAND)</b>\n` +
+        `1. Copy a key above or tap <b>📄 Download ${qty} Keys (.txt)</b> below.\n` +
+        `2. Tap <b>🌐 Open Website</b> (<a href="${esc(siteUrl)}">${esc(siteHost)}</a>) &amp; paste your key.\n` +
+        `3. Tap <b>Unlock</b> — 1 key works on 1 device only.\n` +
+        `4. Need setup help? Tap <b>🤖 Android Video</b> or <b>📱 iOS Video</b> below!` +
+        `</blockquote>`,
       bulkKb,
       CELEBRATION_EFFECT_ID,
     );
