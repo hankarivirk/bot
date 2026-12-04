@@ -2153,21 +2153,15 @@ async function deliverOrder(
     await sendText(
       cfg.botToken,
       userId,
-      `🎉 <b>PAYMENT CONFIRMED!</b>\n\n` +
+      `🎉 <b>Your Access Key</b>\n\n` +
         `<blockquote>` +
-        `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-        `💳 <b>Paid:</b> <b>${paidDisplay}</b>\n` +
-        `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>\n\n` +
-        `🔑 <b>Your Access Key:</b>\n` +
-        `<code>${esc(singleKey)}</code>\n` +
-        `🌐 <b>Website:</b> <a href="${esc(siteUrl)}">${esc(siteHost)}</a>` +
+        `🔑 <code>${esc(singleKey)}</code>\n` +
+        `🌐 <a href="${esc(siteUrl)}">${esc(siteHost)}</a>` +
         `</blockquote>\n\n` +
         `<blockquote expandable>` +
-        `🛡️ <b>HOW TO ACTIVATE (TAP TO EXPAND)</b>\n` +
-        `1. Tap <b>📑 Copy Access Key</b> below.\n` +
-        `2. Tap <b>🌐 Open Website</b> (<a href="${esc(siteUrl)}">${esc(siteHost)}</a>) &amp; paste your key.\n` +
-        `3. Tap <b>Unlock</b> — 1 key works on 1 device only.\n` +
-        `4. Need setup help? Tap <b>🤖 Android Video</b> or <b>📱 iOS Video</b> below!` +
+        `🛡️ <b>How to Use</b>\n` +
+        `1. Copy key &amp; open <a href="${esc(siteUrl)}">${esc(siteHost)}</a>\n` +
+        `2. Paste key &amp; tap <b>Unlock</b> (1 device only)` +
         `</blockquote>`,
       singleKb,
       CELEBRATION_EFFECT_ID,
@@ -2178,7 +2172,7 @@ async function deliverOrder(
       const numbered = keys.map((k, idx) => `${idx + 1}. <code>${esc(k)}</code>`).join("\n");
       preview =
         `\n\n<blockquote expandable>` +
-        `🔑 <b>YOUR ${qty} ACCESS KEYS (TAP TO EXPAND)</b>\n` +
+        `🔑 <b>Keys (${qty}) — Tap to Expand</b>\n` +
         `${numbered}` +
         `</blockquote>`;
     }
@@ -2195,16 +2189,12 @@ async function deliverOrder(
     await sendText(
       cfg.botToken,
       userId,
-      `🎉 <b>BULK ORDER DELIVERED!</b>\n\n` +
+      `🎉 <b>Your ${qty} Access Keys</b>\n\n` +
         `<blockquote>` +
-        `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
-        `📦 <b>Quantity:</b> <b>${qty} Keys</b>\n` +
-        `💳 <b>Paid:</b> <b>${paidDisplay}</b>\n` +
-        `🏷️ <b>UTR / Ref:</b> <code>${esc(txnId || "Verified")}</code>\n` +
-        `🌐 <b>Website:</b> <a href="${esc(siteUrl)}">${esc(siteHost)}</a>` +
+        `📦 <b>Keys:</b> ${qty} Keys\n` +
+        `🌐 <a href="${esc(siteUrl)}">${esc(siteHost)}</a>` +
         `</blockquote>` +
-        `${preview}\n\n` +
-        `📄 <i>All ${qty} keys are attached below. Tap <b>🤖 Android Video</b> or <b>📱 iOS Video</b> for setup guide.</i>`,
+        `${preview}`,
       bulkKb,
       CELEBRATION_EFFECT_ID,
     );
@@ -2224,7 +2214,7 @@ async function deliverOrder(
       userId,
       txtContent,
       `Bulk_Keys_${orderId}.txt`,
-      `📦 <b>${qty} Access Keys</b> · Order <code>${orderId}</code>\n🌐 <a href="${esc(siteUrl)}">${esc(siteHost)}</a>`,
+      `📦 <b>${qty} Access Keys</b>\n🌐 <a href="${esc(siteUrl)}">${esc(siteHost)}</a>`,
     );
   }
 
