@@ -1506,7 +1506,7 @@ function welcomeText(firstName: string | null | undefined, cfg: BotConfig): stri
   );
 }
 
-function buyChoiceUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
+function buyChoiceUi(cfg: BotConfig, fromKey = false): { text: string; kb: InlineKeyboard } {
   const validity = cfg.keyDays === 0 ? "Lifetime" : `${cfg.keyDays} Days`;
   const text =
     `🛍️ <b>Buy Access Keys</b>\n\n` +
@@ -1526,14 +1526,14 @@ function buyChoiceUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
   const kb: InlineKeyboard = {
     inline_keyboard: [
       [btnGreen(`⚡ Single Key — ${fmtInr(cfg.singlePrice)}`, "buy:1")],
-      [btnGreen(`💎 Bulk Keys — ${fmtInr(cfg.bulkPrice)}/key`, "menu:bulk")],
-      [btnRed("❌ Back", "menu:home")],
+      [btnGreen(`💎 Bulk Keys — ${fmtInr(cfg.bulkPrice)}/key`, fromKey ? "menu:bulk_k" : "menu:bulk")],
+      [btnRed("❌ Back", fromKey ? "menu:close" : "menu:home")],
     ],
   };
   return { text, kb };
 }
 
-function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
+function bulkMenuUi(cfg: BotConfig, fromKey = false): { text: string; kb: InlineKeyboard } {
   const text =
     `💎 <b>Bulk Keys Packages</b>\n\n` +
     `<blockquote>` +
@@ -1559,8 +1559,8 @@ function bulkMenuUi(cfg: BotConfig): { text: string; kb: InlineKeyboard } {
   }
   if (row.length > 0) rows.push(row);
 
-  rows.push([btnGreen("🔢 Enter Custom Quantity", "menu:bulk_custom")]);
-  rows.push([btnRed("❌ Back", "menu:buy")]);
+  rows.push([btnGreen("🔢 Enter Custom Quantity", fromKey ? "menu:bulk_custom_k" : "menu:bulk_custom")]);
+  rows.push([btnRed("❌ Back", fromKey ? "menu:buy_k" : "menu:buy")]);
   return { text, kb: { inline_keyboard: rows } };
 }
 
@@ -2146,7 +2146,7 @@ async function deliverOrder(
         [btnCopyBlue("📑 Copy Access Key", singleKey)],
         [btnUrl("🌐 Open Website", siteUrl, "primary")],
         [btnGreen("🤖 Android Video", "menu:vid_android"), btnBlue("📱 iOS Video", "menu:vid_ios")],
-        [btnGreen("🛍️ Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
+        [btnGreen("🛍️ Buy More Keys", "menu:buy_from_key"), btnNeutral("🏠 Main Menu", "menu:home_new")],
       ],
     };
 
@@ -2184,7 +2184,7 @@ async function deliverOrder(
         [btnBlue(`📄 Download ${qty} Keys (.txt)`, `dl:${orderId}`)],
         [btnUrl("🌐 Open Website", siteUrl, "primary")],
         [btnGreen("🤖 Android Video", "menu:vid_android"), btnBlue("📱 iOS Video", "menu:vid_ios")],
-        [btnGreen("🛍️ Buy More Keys", "menu:buy"), btnNeutral("🏠 Main Menu", "menu:home")],
+        [btnGreen("🛍️ Buy More Keys", "menu:buy_from_key"), btnNeutral("🏠 Main Menu", "menu:home_new")],
       ],
     };
 
@@ -3686,7 +3686,14 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
     const isMediaMessage = Boolean(
       q.message?.video || q.message?.document || q.message?.photo || q.message?.animation,
     );
-    const msgId = isMediaMessage ? undefined : q.message?.message_id;
+    // Never overwrite delivered Access Key messages (including older ones already in user chats!)
+    const rawMsgText = q.message?.text ?? "";
+    const isProtectedKeyMsg =
+      rawMsgText.includes("Your Access Key") ||
+      rawMsgText.includes("Access Keys") && rawMsgText.includes("HOW TO ACTIVATE") ||
+      rawMsgText.includes("PAYMENT CONFIRMED!") ||
+      rawMsgText.includes("BULK ORDER DELIVERED!");
+    const msgId = isMediaMessage || isProtectedKeyMsg ? undefined : q.message?.message_id;
 
     await upsertBotUser(sql, user);
 
@@ -3713,6 +3720,23 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       const action = data.slice(5);
       await answerCb(cfg.botToken, q.id);
 
+      if (action === "close") {
+        // Closes temporary Buy menu opened from a Key message, returning user right back to their untouched key!
+        await deleteMsg(cfg.botToken, chatId, q.message?.message_id);
+        return;
+      }
+
+      if (action === "home_new") {
+        const supportUrl = await getSupportUrl(sql, cfg);
+        await sendText(
+          cfg.botToken,
+          chatId,
+          welcomeText(user.first_name, cfg),
+          mainMenuKb(user.id, cfg, supportUrl),
+        );
+        return;
+      }
+
       if (action === "home") {
         const supportUrl = await getSupportUrl(sql, cfg);
         await editOrSend(
@@ -3725,8 +3749,20 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         return;
       }
 
+      if (action === "buy_from_key") {
+        const { text, kb } = buyChoiceUi(cfg, true);
+        await sendText(cfg.botToken, chatId, text, kb);
+        return;
+      }
+
+      if (action === "buy_k") {
+        const { text, kb } = buyChoiceUi(cfg, true);
+        await editOrSend(cfg.botToken, chatId, msgId, text, kb);
+        return;
+      }
+
       if (action === "buy") {
-        const { text, kb } = buyChoiceUi(cfg);
+        const { text, kb } = buyChoiceUi(cfg, isProtectedKeyMsg);
         await editOrSend(cfg.botToken, chatId, msgId, text, kb);
         return;
       }
@@ -3799,13 +3835,14 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         return;
       }
 
-      if (action === "bulk") {
-        const { text, kb } = bulkMenuUi(cfg);
+      if (action === "bulk" || action === "bulk_k") {
+        const { text, kb } = bulkMenuUi(cfg, action === "bulk_k");
         await editOrSend(cfg.botToken, chatId, msgId, text, kb);
         return;
       }
 
-      if (action === "bulk_custom") {
+      if (action === "bulk_custom" || action === "bulk_custom_k") {
+        const backAction = action === "bulk_custom_k" ? "menu:bulk_k" : "menu:bulk";
         await setBotUserState(sql, user.id, "bulk_custom_qty", null);
         await editOrSend(
           cfg.botToken,
@@ -3813,7 +3850,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           msgId,
           `🔢 <b>Custom Quantity</b>\n\n` +
             `Send number of keys (<b>${cfg.bulkMin}–${cfg.bulkMax}</b>) · Rate: <b>${fmtInr(cfg.bulkPrice)}/key</b>`,
-          { inline_keyboard: [[btnRed("❌ Cancel", "menu:bulk")]] },
+          { inline_keyboard: [[btnRed("❌ Cancel", backAction)]] },
         );
         return;
       }
