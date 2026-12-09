@@ -1,6 +1,6 @@
 {
-  "name": "zimbola-bot-railway-paytm",
-  "version": "4.0.0",
+  "name": "zimbola-bot-railway-gateway",
+  "version": "5.0.0",
   "private": true,
   "type": "module",
   "engines": {

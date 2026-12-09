@@ -35,8 +35,8 @@ async function handleHttpRequest(
         ok: true,
         service: "zimbola-telegram-bot",
         mode: "long-polling",
-        gateway: "paytm-merchant-qr",
-        manualAmountMode: !cfg.paytmPrefillAmount,
+        gateway: "anujbots-autoqr",
+        manualAmountMode: !cfg.gatewayPrefillAmount,
         qrExpiryMinutes: cfg.orderTimeoutMin,
         pollIntervalSec: cfg.pollIntervalSec,
         lastPoll: lastPollSummary,
@@ -62,7 +62,7 @@ const server = http.createServer((req, res) => {
 async function runPaymentPollerLoop(): Promise<void> {
   const cfg = getBotConfig();
   console.log(
-    `[poller] Started Paytm auto-verification & expiry loop (tick=3s, Paytm poll=${cfg.pollIntervalSec}s, expiry=${cfg.orderTimeoutMin}m, manualAmount=${!cfg.paytmPrefillAmount})`,
+    `[poller] Started Gateway auto-verification & expiry loop (tick=3s, poll=${cfg.pollIntervalSec}s, expiry=${cfg.orderTimeoutMin}m, manualAmount=${!cfg.gatewayPrefillAmount})`,
   );
   while (!shuttingDown) {
     if (!pollBusy) {
@@ -131,15 +131,15 @@ async function main(): Promise<void> {
     );
     process.exit(1);
   }
-  if (!cfg.paytmMid || !cfg.paytmUpi) {
+  if (!cfg.gatewayApiKey) {
     console.warn(
-      "[warn] PAYTM_MID or PAYTM_UPI is missing. Set them in Railway Variables to enable Paytm payments.",
+      "[warn] GATEWAY_API_KEY is missing. Set it in Railway Variables to enable UPI payments.",
     );
   }
 
   server.listen(PORT, "0.0.0.0", () => {
     console.log(
-      `[http] Server listening on port ${PORT} (Paytm QR, expiry=${cfg.orderTimeoutMin}m, manualAmount=${!cfg.paytmPrefillAmount})`,
+      `[http] Server listening on port ${PORT} (AutoQR Gateway, expiry=${cfg.orderTimeoutMin}m, manualAmount=${!cfg.gatewayPrefillAmount})`,
     );
   });
 

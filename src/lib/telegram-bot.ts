@@ -12,14 +12,14 @@ import {
 } from "./security.js";
 import { normalizeBotUrl } from "./botUrl.js";
 import {
-  DEFAULT_PAYTM_CHECK_API,
-  createPaytmOrderQr,
-  fetchPaytmOrderStatus,
+  DEFAULT_GATEWAY_API_KEY,
+  DEFAULT_GATEWAY_API_URL,
+  createGatewayOrderQr,
+  fetchGatewayOrderStatus,
   formatIstTimeShort,
-  verifyPaytmConnection,
-  warmPaytmCheckApi,
-  type PaytmConfig,
-} from "./paytm.js";
+  verifyGatewayConnection,
+  type GatewayConfig,
+} from "./gateway.js";
 
 // ============================================================================
 // Configuration (read dynamically from process.env)
@@ -37,12 +37,9 @@ export type BotConfig = {
   logsGroupTitle: string;
   logsTopicId: number | null;
   logsAlsoDm: boolean;
-  paytmMid: string;
-  paytmUpi: string;
-  paytmPayeeName: string;
-  paytmTxnNote: string;
-  paytmPrefillAmount: boolean;
-  paytmCheckApi: string;
+  gatewayApiUrl: string;
+  gatewayApiKey: string;
+  gatewayPrefillAmount: boolean;
   websiteUrl: string;
   pollIntervalSec: number;
   orderCooldownSec: number;
@@ -144,18 +141,18 @@ export function getBotConfig(): BotConfig {
     logsGroupTitle: "",
     logsTopicId: null,
     logsAlsoDm: false,
-    paytmMid: (process.env["PAYTM_MID"] ?? "").trim(),
-    paytmUpi: (process.env["PAYTM_UPI"] ?? "").trim(),
-    paytmPayeeName: (process.env["PAYTM_PAYEE_NAME"] ?? "Paytm").trim() || "Paytm",
-    paytmTxnNote:
-      (process.env["PAYTM_TXN_NOTE"] ?? "Verified Paytm Account").trim() ||
-      "Verified Paytm Account",
-    paytmPrefillAmount: parseBoolEnv(process.env["PAYTM_PREFILL_AMOUNT"], false),
-    paytmCheckApi: (
-      process.env["PAYTM_CHECK_API"] ??
-      process.env["PAYTM_STATUS_URL"] ??
-      DEFAULT_PAYTM_CHECK_API
-    ).trim() || DEFAULT_PAYTM_CHECK_API,
+    gatewayApiUrl: (
+      process.env["GATEWAY_API_URL"] ??
+      process.env["PAYMENT_API_URL"] ??
+      DEFAULT_GATEWAY_API_URL
+    ).trim() || DEFAULT_GATEWAY_API_URL,
+    gatewayApiKey: (
+      process.env["GATEWAY_API_KEY"] ??
+      process.env["ANUJ_API_KEY"] ??
+      process.env["PAYMENT_API_KEY"] ??
+      DEFAULT_GATEWAY_API_KEY
+    ).trim() || DEFAULT_GATEWAY_API_KEY,
+    gatewayPrefillAmount: parseBoolEnv(process.env["GATEWAY_PREFILL_AMOUNT"], false),
     websiteUrl: (process.env["WEBSITE_URL"] ?? "https://zimbolaclux.shop").trim().replace(/\/+$/, ""),
     pollIntervalSec,
     orderCooldownSec,
@@ -180,14 +177,11 @@ export function getBotConfig(): BotConfig {
   };
 }
 
-function toPaytmConfig(cfg: BotConfig): PaytmConfig {
+function toGatewayConfig(cfg: BotConfig): GatewayConfig {
   return {
-    mid: cfg.paytmMid,
-    upiId: cfg.paytmUpi,
-    payeeName: cfg.paytmPayeeName,
-    txnNote: cfg.paytmTxnNote,
-    prefillAmount: cfg.paytmPrefillAmount,
-    checkApiUrl: cfg.paytmCheckApi,
+    apiUrl: cfg.gatewayApiUrl,
+    apiKey: cfg.gatewayApiKey,
+    prefillAmount: cfg.gatewayPrefillAmount,
   };
 }
 
@@ -1060,13 +1054,13 @@ async function getSupportUrl(
 }
 
 // ============================================================================
-// Paytm Merchant Gateway Helpers (see ./paytm.ts)
+// AutoQR UPI Gateway Helpers (see ./gateway.ts)
 // ============================================================================
-function isPaytmConfigured(cfg: BotConfig): boolean {
-  return Boolean(cfg.paytmMid && cfg.paytmUpi);
+function isGatewayConfigured(cfg: BotConfig): boolean {
+  return Boolean(cfg.gatewayApiUrl && cfg.gatewayApiKey);
 }
 
-const lastPaytmOrderCheckMap = new Map<string, number>();
+const lastGatewayOrderCheckMap = new Map<string, number>();
 const underpaidNotifiedOrders = new Set<string>();
 
 // ============================================================================
@@ -1080,6 +1074,7 @@ const activeCancelOrders = new Set<string>();
 type OrderCheckOutcome = {
   paid: boolean;
   underpaid: boolean;
+  expired?: boolean;
   paidAmount: number;
   respMsg?: string;
   error?: string;
@@ -1106,7 +1101,7 @@ function pruneAntiSpamMaps(nowMs: number): void {
     userLastCbAtMap,
     userLastStartAtMap,
     userLastActiveNoticeMap,
-    lastPaytmOrderCheckMap,
+    lastGatewayOrderCheckMap,
   ]) {
     if (m.size > 500) {
       for (const [k, ts] of m) {
@@ -1517,8 +1512,8 @@ function buyChoiceUi(cfg: BotConfig, fromKey = false): { text: string; kb: Inlin
     `• Min ${cfg.bulkMin} keys · Copyable list + <code>.txt</code> file` +
     `</blockquote>\n\n` +
     `<blockquote expandable>` +
-    `ℹ️ <b>HOW PAYTM UPI PAYMENT WORKS (TAP TO EXPAND)</b>\n` +
-    `• Pick Single or Bulk to get your unique Order ID Paytm QR.\n` +
+    `ℹ️ <b>HOW UPI PAYMENT WORKS (TAP TO EXPAND)</b>\n` +
+    `• Pick Single or Bulk to get your unique Order ID UPI QR.\n` +
     `• Scan QR in any UPI app and <b>manually enter the exact amount</b> shown below the QR.\n` +
     `• Your key unlocks and delivers automatically right after payment!` +
     `</blockquote>`;
@@ -1542,7 +1537,7 @@ function bulkMenuUi(cfg: BotConfig, fromKey = false): { text: string; kb: Inline
     `</blockquote>\n\n` +
     `<blockquote expandable>` +
     `ℹ️ <b>BULK PAYMENT NOTE (TAP TO EXPAND)</b>\n` +
-    `• Scan the Paytm QR and <b>manually enter the exact total amount</b> shown on checkout.\n` +
+    `• Scan the UPI QR and <b>manually enter the exact total amount</b> shown on checkout.\n` +
     `• All unique keys deliver immediately after verification.` +
     `</blockquote>\n\n` +
     `Choose a pack or enter a custom quantity:`;
@@ -1666,7 +1661,7 @@ function buildCheckoutCaption(
   remainingSec: number,
 ): string {
   const isBulk = qty > 1;
-  const header = isBulk ? `💎 <b>Bulk Checkout (${qty} Keys)</b>` : `⚡ <b>Paytm UPI Checkout</b>`;
+  const header = isBulk ? `💎 <b>Bulk Checkout (${qty} Keys)</b>` : `⚡ <b>Instant UPI Checkout</b>`;
   const amountLine = isBulk
     ? `💳 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b> <i>(${qty} × ${fmtInr(unitPrice)})</i>`
     : `💳 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b>`;
@@ -1682,7 +1677,7 @@ function buildCheckoutCaption(
     timerLine = `⚠️ <b>5 MIN LEFT!</b> Complete payment before ${expClock}`;
   }
 
-  const manualAmountNote = cfg.paytmPrefillAmount
+  const manualAmountNote = cfg.gatewayPrefillAmount
     ? `📱 Scan QR with any UPI app and confirm exact <b>${fmtInr(amount)}</b>.`
     : `⚠️ <b>MANUAL AMOUNT:</b> Scan QR &amp; khud exact <b>${fmtInr(amount)}</b> bharna hai!`;
 
@@ -1696,7 +1691,7 @@ function buildCheckoutCaption(
     `</blockquote>\n\n` +
     `<blockquote expandable>` +
     `📱 <b>HOW TO PAY (TAP TO EXPAND)</b>\n` +
-    `1. Scan this Paytm QR in <b>PhonePe, GPay, Paytm, FamPay</b>, or any UPI app.\n` +
+    `1. Scan this QR in <b>PhonePe, GPay, Paytm, FamPay</b>, or any UPI app.\n` +
     `2. Manually enter <b>${fmtInr(amount)}</b> (kam amount mat bharna — kam pay karne par key nahi milegi).\n` +
     `3. Order ID <code>${orderId}</code> auto-linked hai — payment hote hi key automatically aa jayegi.\n` +
     `4. Paid already? Tap <b>🔄 Check Payment</b> below. Do NOT pay after expiry!` +
@@ -1769,10 +1764,10 @@ async function sendPaymentQr(
     });
   };
 
-  if (!isPaytmConfigured(cfg)) {
+  if (!isGatewayConfigured(cfg)) {
     await notifyBusyOrBlocked(
-      "⚠️ Paytm gateway is not configured yet. Contact admin.",
-      "⚠️ Paytm payment gateway is not configured yet. Please contact the administrator.",
+      "⚠️ Payment gateway is not configured yet. Contact admin.",
+      "⚠️ Payment gateway is not configured yet. Please contact the administrator.",
     );
     return;
   }
@@ -1913,7 +1908,7 @@ async function sendPaymentQr(
         RETURNING order_id
       `) as { order_id: string }[];
       if (updated.length > 0) {
-        lastPaytmOrderCheckMap.delete(old.order_id);
+        lastGatewayOrderCheckMap.delete(old.order_id);
         underpaidNotifiedOrders.delete(old.order_id);
         await deleteMsg(cfg.botToken, old.qr_chat_id, old.warn_msg_id);
         await swapQrMessageWithStatusBanner(
@@ -1935,21 +1930,22 @@ async function sendPaymentQr(
     `) as { ref_code: string | null }[];
     const refCode = userRows[0]?.ref_code ?? null;
 
-    const orderId = newOrderId();
-    const expiresAt = new Date(Date.now() + cfg.orderTimeoutMin * 60 * 1000);
-
-    const paytmCfg = toPaytmConfig(cfg);
-    warmPaytmCheckApi(paytmCfg);
-    const qrRes = await createPaytmOrderQr(paytmCfg, { orderId, amount });
-    if (!qrRes.ok || !qrRes.qrPng || !qrRes.upiUri) {
-      console.error("[bot] Paytm QR generation failed:", orderId, qrRes.error);
+    const gwCfg = toGatewayConfig(cfg);
+    const qrRes = await createGatewayOrderQr(gwCfg, { amount, note: `u${uid}` });
+    if (!qrRes.ok || !qrRes.orderId || !qrRes.qrPng || !qrRes.upiUri) {
+      console.error("[bot] Gateway QR generation failed:", qrRes.error);
       await sendText(
         cfg.botToken,
         user.id,
-        `⚠️ Could not generate Paytm QR right now. Please try again.\n<i>Ref: ${esc(qrRes.error || "QR Error")}</i>`,
+        `⚠️ Could not generate payment QR right now. Please try again.\n<i>Ref: ${esc(qrRes.error || "QR Error")}</i>`,
       );
       return;
     }
+
+    const orderId = qrRes.orderId;
+    const effectiveAmount = qrRes.amount > 0 ? qrRes.amount : amount;
+    const timeoutSec = qrRes.secondsLeft ?? cfg.orderTimeoutMin * 60;
+    const expiresAt = new Date(Date.now() + timeoutSec * 1000);
 
     const remainingSec = Math.max(60, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
     const caption = buildCheckoutCaption(
@@ -1957,7 +1953,7 @@ async function sendPaymentQr(
       orderId,
       qty,
       unitPrice,
-      amount,
+      effectiveAmount,
       expiresAt,
       remainingSec,
     );
@@ -1967,7 +1963,7 @@ async function sendPaymentQr(
       cfg.botToken,
       user.id,
       qrRes.qrPng,
-      `Paytm_QR_${orderId}.png`,
+      `UPI_QR_${orderId}.png`,
       caption,
       qrKb,
     );
@@ -1996,7 +1992,7 @@ async function sendPaymentQr(
         ${user.username ?? null},
         ${qty},
         ${unitPrice},
-        ${amount},
+        ${effectiveAmount},
         ${orderType},
         ${refCode},
         'pending',
@@ -2054,7 +2050,7 @@ async function deliverOrder(
       ? `${fmtInr(displayPaidAmount)} <i>(Order ${fmtInr(orderAmount)})</i>`
       : fmtInr(orderAmount);
 
-  lastPaytmOrderCheckMap.delete(orderId);
+  lastGatewayOrderCheckMap.delete(orderId);
   underpaidNotifiedOrders.delete(orderId);
   await deleteMsg(cfg.botToken, order.qr_chat_id, order.warn_msg_id);
   await swapQrMessageWithStatusBanner(
@@ -2271,7 +2267,7 @@ async function notifyUnderpaidOnce(
     return;
   }
 
-  lastPaytmOrderCheckMap.delete(order.order_id);
+  lastGatewayOrderCheckMap.delete(order.order_id);
   userLastManualCheckMap.delete(`${order.user_id}:${order.order_id}`);
   await deleteMsg(cfg.botToken, order.qr_chat_id, order.warn_msg_id);
 
@@ -2308,7 +2304,7 @@ async function notifyUnderpaidOnce(
 
   const botUser = await getBotUsername(cfg.botToken);
   const underpaidAlertText =
-    `⚠️ <b>UNDERPAID PAYTM ORDER (NO KEY ISSUED)</b>\n` +
+    `⚠️ <b>UNDERPAID ORDER (NO KEY ISSUED)</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `<blockquote>` +
     `🧾 <b>Order:</b> <code>${order.order_id}</code>\n` +
@@ -2330,14 +2326,42 @@ async function notifyUnderpaidOnce(
   });
 }
 
+async function expirePendingOrder(
+  sql: NeonQueryFunction<false, false>,
+  cfg: BotConfig,
+  order: BotOrderRow,
+  reasonText: string,
+): Promise<boolean> {
+  const expRows = (await sql`
+    UPDATE public.bot_orders
+    SET status = 'expired'
+    WHERE order_id = ${order.order_id} AND status = 'pending'
+    RETURNING order_id
+  `) as { order_id: string }[];
+
+  if (expRows.length === 0) return false;
+
+  lastGatewayOrderCheckMap.delete(order.order_id);
+  underpaidNotifiedOrders.delete(order.order_id);
+  await deleteMsg(cfg.botToken, order.qr_chat_id, order.warn_msg_id);
+  await swapQrMessageWithStatusBanner(
+    cfg.botToken,
+    order,
+    "expired",
+    buildExpiredCaption(order, reasonText),
+    buildExpiredKb(order),
+  );
+  return true;
+}
+
 async function checkSingleOrder(
   sql: NeonQueryFunction<false, false>,
   cfg: BotConfig,
   order: BotOrderRow,
-  source = "paytm-auto",
+  source = "gateway-auto",
 ): Promise<OrderCheckOutcome> {
-  if (!isPaytmConfigured(cfg)) {
-    return { paid: false, underpaid: false, paidAmount: 0, error: "Paytm not configured" };
+  if (!isGatewayConfigured(cfg)) {
+    return { paid: false, underpaid: false, paidAmount: 0, error: "Gateway not configured" };
   }
 
   // Deduplicate concurrent checks for the same order (poller + user button tap share 1 API call!)
@@ -2347,8 +2371,12 @@ async function checkSingleOrder(
   }
 
   const run = (async (): Promise<OrderCheckOutcome> => {
-    lastPaytmOrderCheckMap.set(order.order_id, Date.now());
-    const st = await fetchPaytmOrderStatus(toPaytmConfig(cfg), order.order_id, Number(order.amount));
+    lastGatewayOrderCheckMap.set(order.order_id, Date.now());
+    const st = await fetchGatewayOrderStatus(
+      toGatewayConfig(cfg),
+      order.order_id,
+      Number(order.amount),
+    );
     if (st.paid) {
       const delivered = await deliverOrder(sql, cfg, order, st.txnId, source, false, st.paidAmount);
       return { paid: delivered, underpaid: false, paidAmount: st.paidAmount, respMsg: st.respMsg };
@@ -2356,6 +2384,16 @@ async function checkSingleOrder(
     if (st.underpaid) {
       await notifyUnderpaidOnce(sql, cfg, order, st.paidAmount, st.txnId);
       return { paid: false, underpaid: true, paidAmount: st.paidAmount, respMsg: st.respMsg };
+    }
+    if (st.expired) {
+      await expirePendingOrder(sql, cfg, order, "Gateway Timer Ended");
+      return {
+        paid: false,
+        underpaid: false,
+        expired: true,
+        paidAmount: 0,
+        respMsg: st.respMsg || "EXPIRED",
+      };
     }
     return {
       paid: false,
@@ -2447,7 +2485,7 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
   expired: number;
 }> {
   const baseCfg = getBotConfig();
-  if (!baseCfg.botToken || !isPaytmConfigured(baseCfg)) {
+  if (!baseCfg.botToken || !isGatewayConfigured(baseCfg)) {
     return { checked: 0, delivered: 0, expired: 0 };
   }
 
@@ -2473,49 +2511,44 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
     const expiresAt = new Date(Number.isFinite(expMs) ? expMs : fallbackExpMs);
     const remainingSec = Math.floor((expiresAt.getTime() - nowMs) / 1000);
 
-    // 1. Expired -> final Paytm order status check first so last-second payments never get missed!
+    // 1. Expired -> final gateway status check first so last-second payments never get missed!
     if (remainingSec <= 0) {
       try {
-        const res = await checkSingleOrder(sql, cfg, order, "paytm-poller-final");
+        const res = await checkSingleOrder(sql, cfg, order, "gateway-poller-final");
         if (res.paid) {
           delivered += 1;
+          continue;
+        }
+        if (res.expired) {
+          expired += 1;
           continue;
         }
       } catch {
         // Proceed to expire
       }
 
-      const expRows = (await sql`
-        UPDATE public.bot_orders
-        SET status = 'expired'
-        WHERE order_id = ${order.order_id} AND status = 'pending'
-        RETURNING order_id
-      `) as { order_id: string }[];
-
-      if (expRows.length > 0) {
-        expired += 1;
-        lastPaytmOrderCheckMap.delete(order.order_id);
-        underpaidNotifiedOrders.delete(order.order_id);
-        await deleteMsg(cfg.botToken, order.qr_chat_id, order.warn_msg_id);
-        await swapQrMessageWithStatusBanner(
-          cfg.botToken,
-          order,
-          "expired",
-          buildExpiredCaption(order, `${cfg.orderTimeoutMin}-Min Timer Ended`),
-          buildExpiredKb(order),
-        );
-      }
+      const didExpire = await expirePendingOrder(
+        sql,
+        cfg,
+        order,
+        `${cfg.orderTimeoutMin}-Min Timer Ended`,
+      );
+      if (didExpire) expired += 1;
       continue;
     }
 
-    // 2. Automatic Paytm Order Status Polling
-    const lastCheck = lastPaytmOrderCheckMap.get(order.order_id) ?? 0;
+    // 2. Automatic Gateway Order Status Polling (autoverify.php)
+    const lastCheck = lastGatewayOrderCheckMap.get(order.order_id) ?? 0;
     if (forcePollNow || nowMs - lastCheck >= minPollGapMs) {
-      lastPaytmOrderCheckMap.set(order.order_id, nowMs);
+      lastGatewayOrderCheckMap.set(order.order_id, nowMs);
       try {
-        const res = await checkSingleOrder(sql, cfg, order, "paytm-poller");
+        const res = await checkSingleOrder(sql, cfg, order, "gateway-poller");
         if (res.paid) {
           delivered += 1;
+          continue;
+        }
+        if (res.expired) {
+          expired += 1;
           continue;
         }
       } catch {
@@ -3047,7 +3080,7 @@ async function handleAdminCallback(
     if (o.status === "pending" || o.status === "expired" || o.status === "cancelled") {
       kbRows.push([
         btnBlue("✅ Approve & Deliver", `adm:approve:${orderId}`),
-        btnNeutral("🔍 Paytm Check", `adm:paytm:${orderId}`),
+        btnNeutral("🔍 Gateway Check", `adm:gw:${orderId}`),
       ]);
     } else if (o.status === "delivery_failed") {
       kbRows.push([btnBlue("🔁 Retry Key Delivery", `adm:retry:${orderId}`)]);
@@ -3119,25 +3152,26 @@ async function handleAdminCallback(
     return;
   }
 
-  if ((section === "paytm" || section === "payu" || section === "cf") && parts[2]) {
+  if ((section === "gw" || section === "paytm" || section === "payu" || section === "cf") && parts[2]) {
     const orderId = parts[2];
     const rows = (await sql`
       SELECT amount FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
     `) as { amount: string }[];
     const expected = rows[0] ? Number(rows[0].amount) : cfg.singlePrice;
-    const st = await fetchPaytmOrderStatus(toPaytmConfig(cfg), orderId, expected);
-    const masked = cfg.paytmMid ? st.raw.split(cfg.paytmMid).join("***MID***") : st.raw;
+    const st = await fetchGatewayOrderStatus(toGatewayConfig(cfg), orderId, expected);
+    const masked = cfg.gatewayApiKey ? st.raw.split(cfg.gatewayApiKey).join("***KEY***") : st.raw;
     await editOrSend(
       cfg.botToken,
       chatId,
       msgId,
-      `🔍 <b>PAYTM STATUS CHECK</b>\n` +
+      `🔍 <b>GATEWAY STATUS CHECK</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
         `<blockquote>` +
         `🧾 <b>Order:</b> <code>${orderId}</code>\n` +
         `📡 <b>Status:</b> <b>${esc(st.status)}</b> · Paid: <b>${st.paid}</b>${st.underpaid ? ` (⚠️ Underpaid: ${fmtInr(st.paidAmount)})` : ""}\n` +
         `💳 <b>Expected:</b> ${fmtInr(expected)} · <b>Received:</b> ${fmtInr(st.paidAmount)}\n` +
         `🏷️ <b>UTR / Txn:</b> <code>${esc(st.txnId || "—")}</code>` +
+        (st.payer ? `\n👤 <b>Payer:</b> ${esc(st.payer)}` : "") +
         `</blockquote>\n\n` +
         `<blockquote expandable><pre>${esc(masked.slice(0, 2200))}</pre></blockquote>`,
       { inline_keyboard: [[btnRed("❌ Back to Order", `adm:ord:${orderId}`)]] },
@@ -3222,10 +3256,9 @@ async function handleAdminCallback(
         `💾 <b>Database:</b> ✅ Neon PostgreSQL (Direct Key Sync)\n` +
         `📡 <b>Webhook:</b> <code>${esc(whUrl)}</code>\n` +
         `📥 <b>Pending Updates:</b> ${pendingCnt}\n` +
-        `💳 <b>Gateway:</b> Paytm Merchant QR (OrderID + ${cfg.paytmPrefillAmount ? "Auto Amount" : "Manual Amount"})\n` +
-        `🆔 <b>Paytm MID:</b> <code>${esc(cfg.paytmMid ? `${cfg.paytmMid.slice(0, 4)}••••${cfg.paytmMid.slice(-4)}` : "Not Set")}</code>\n` +
-        `📱 <b>Paytm UPI:</b> <code>${esc(cfg.paytmUpi || "Not Set")}</code>\n` +
-        `🔗 <b>Check API:</b> <code>${esc(cfg.paytmCheckApi)}</code>\n` +
+        `💳 <b>Gateway:</b> AutoQR UPI Gateway (${cfg.gatewayPrefillAmount ? "Auto Amount" : "Manual Amount"})\n` +
+        `🔗 <b>Gateway URL:</b> <code>${esc(cfg.gatewayApiUrl)}</code>\n` +
+        `🔑 <b>API Key:</b> <code>${esc(cfg.gatewayApiKey ? `${cfg.gatewayApiKey.slice(0, 8)}••••${cfg.gatewayApiKey.slice(-4)}` : "Not Set")}</code>\n` +
         `⏳ <b>QR Expiry:</b> ${cfg.orderTimeoutMin}m · <b>Auto-Poll:</b> every ${cfg.pollIntervalSec}s\n` +
         `🛡️ <b>Anti-Spam:</b> 1 Active QR · ${cfg.orderCooldownSec}s QR CD · ${cfg.checkCooldownSec}s Check CD\n` +
         `📣 <b>Logs Group:</b> ${cfg.logsGroupId ? `${esc(cfg.logsGroupTitle || "Set")} (<code>${esc(cfg.logsGroupId)}</code>${cfg.logsTopicId ? ` · Topic ${cfg.logsTopicId}` : ""})` : "Not Set (Owner/Sudo DMs)"}\n` +
@@ -3236,7 +3269,7 @@ async function handleAdminCallback(
         `</blockquote>`,
       {
         inline_keyboard: [
-          [btnBlue("🔄 Sweep Pending Payments", "adm:sweep"), btnBlue("📡 Test Paytm API", "adm:test_paytm")],
+          [btnBlue("🔄 Sweep Pending Payments", "adm:sweep"), btnBlue("📡 Test Gateway API", "adm:test_gw")],
           [btnNeutral("🔄 Refresh", "adm:health"), btnRed("❌ Back to Admin", "adm:home")],
         ],
       },
@@ -3244,20 +3277,19 @@ async function handleAdminCallback(
     return;
   }
 
-  if (section === "test_paytm") {
-    const res = await verifyPaytmConnection(toPaytmConfig(cfg));
+  if (section === "test_gw" || section === "test_paytm") {
+    const res = await verifyGatewayConnection(toGatewayConfig(cfg));
     await editOrSend(
       cfg.botToken,
       chatId,
       msgId,
       res.ok
-        ? `✅ <b>PAYTM API CONNECTED</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
+        ? `✅ <b>GATEWAY API CONNECTED</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
             `<blockquote>` +
-            `• <b>UPI ID:</b> <code>${esc(res.upiId)}</code>\n` +
             `• <b>Endpoint:</b> <code>${esc(res.endpointUsed)}</code>\n` +
             `• <b>Result:</b> ${esc(res.detail)}` +
             `</blockquote>`
-        : `❌ <b>PAYTM API CHECK FAILED</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
+        : `❌ <b>GATEWAY API CHECK FAILED</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
             `<blockquote>` +
             `• <b>Endpoint:</b> <code>${esc(res.endpointUsed || "—")}</code>\n` +
             `• <b>Error:</b> ${esc(res.detail)}` +
@@ -3653,7 +3685,7 @@ async function sendOrderInspectorById(
   if (o.status !== "paid") {
     kbRows.push([
       btnBlue("✅ Approve & Deliver", `adm:approve:${orderId}`),
-      btnNeutral("🔍 Paytm Check", `adm:paytm:${orderId}`),
+      btnNeutral("🔍 Gateway Check", `adm:gw:${orderId}`),
     ]);
   }
   if (o.status === "delivery_failed") {
@@ -4006,7 +4038,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       }
 
       userLastManualCheckMap.set(chkKey, nowMs);
-      const chk = await checkSingleOrder(sql, cfg, order, "paytm-user-check");
+      const chk = await checkSingleOrder(sql, cfg, order, "gateway-user-check");
       if (chk.paid) {
         await answerCb(cfg.botToken, q.id, "✅ Payment verified! Delivering your key...");
       } else if (chk.underpaid) {
@@ -4014,6 +4046,13 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           cfg.botToken,
           q.id,
           `⚠️ Received ${fmtInr(chk.paidAmount)} (less than ${fmtInr(Number(order.amount))}). No key issued.`,
+          true,
+        );
+      } else if (chk.expired) {
+        await answerCb(
+          cfg.botToken,
+          q.id,
+          "⌛ This QR has expired. Tap Generate Fresh QR to create a new one.",
           true,
         );
       } else {
@@ -4051,7 +4090,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         );
         const ord = cancelled[0];
         if (ord) {
-          lastPaytmOrderCheckMap.delete(ord.order_id);
+          lastGatewayOrderCheckMap.delete(ord.order_id);
           underpaidNotifiedOrders.delete(ord.order_id);
           userLastManualCheckMap.delete(`${user.id}:${ord.order_id}`);
           await deleteMsg(cfg.botToken, ord.qr_chat_id, ord.warn_msg_id);
@@ -4256,8 +4295,8 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         SELECT amount FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
       `) as { amount: string }[];
       const expected = rows[0] ? Number(rows[0].amount) : cfg.singlePrice;
-      const st = await fetchPaytmOrderStatus(toPaytmConfig(cfg), orderId, expected);
-      const masked = cfg.paytmMid ? st.raw.split(cfg.paytmMid).join("***MID***") : st.raw;
+      const st = await fetchGatewayOrderStatus(toGatewayConfig(cfg), orderId, expected);
+      const masked = cfg.gatewayApiKey ? st.raw.split(cfg.gatewayApiKey).join("***KEY***") : st.raw;
       await sendText(
         cfg.botToken,
         user.id,
@@ -4655,16 +4694,16 @@ export async function registerTelegramWebhook(origin: string): Promise<{
 
 export async function getTelegramWebhookStatus(): Promise<{
   configured: boolean;
-  paytmConfigured: boolean;
+  gatewayConfigured: boolean;
   webhookUrl: string;
   botUsername: string;
   pendingUpdates: number;
 }> {
   const cfg = getBotConfig();
   const configured = Boolean(cfg.botToken);
-  const paytmConfigured = isPaytmConfigured(cfg);
+  const gatewayConfigured = isGatewayConfigured(cfg);
   if (!configured) {
-    return { configured, paytmConfigured, webhookUrl: "", botUsername: "", pendingUpdates: 0 };
+    return { configured, gatewayConfigured, webhookUrl: "", botUsername: "", pendingUpdates: 0 };
   }
 
   const [wh, username] = await Promise.all([
@@ -4674,7 +4713,7 @@ export async function getTelegramWebhookStatus(): Promise<{
 
   return {
     configured,
-    paytmConfigured,
+    gatewayConfigured,
     webhookUrl: wh.ok && wh.result?.url ? wh.result.url : "",
     botUsername: username,
     pendingUpdates: wh.ok ? (wh.result?.pending_update_count ?? 0) : 0,
