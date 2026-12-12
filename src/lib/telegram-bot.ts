@@ -152,7 +152,7 @@ export function getBotConfig(): BotConfig {
       process.env["PAYMENT_API_KEY"] ??
       DEFAULT_GATEWAY_API_KEY
     ).trim() || DEFAULT_GATEWAY_API_KEY,
-    gatewayPrefillAmount: parseBoolEnv(process.env["GATEWAY_PREFILL_AMOUNT"], false),
+    gatewayPrefillAmount: parseBoolEnv(process.env["GATEWAY_PREFILL_AMOUNT"], true),
     websiteUrl: (process.env["WEBSITE_URL"] ?? "https://zimbolaclux.shop").trim().replace(/\/+$/, ""),
     pollIntervalSec,
     orderCooldownSec,
@@ -1514,7 +1514,9 @@ function buyChoiceUi(cfg: BotConfig, fromKey = false): { text: string; kb: Inlin
     `<blockquote expandable>` +
     `ℹ️ <b>HOW UPI PAYMENT WORKS (TAP TO EXPAND)</b>\n` +
     `• Pick Single or Bulk to get your unique Order ID UPI QR.\n` +
-    `• Scan QR in any UPI app and <b>manually enter the exact amount</b> shown below the QR.\n` +
+    (cfg.gatewayPrefillAmount
+      ? `• Scan QR in any UPI app — the exact amount is <b>auto-filled</b>!\n`
+      : `• Scan QR in any UPI app and <b>manually enter the exact amount</b> shown below the QR.\n`) +
     `• Your key unlocks and delivers automatically right after payment!` +
     `</blockquote>`;
 
@@ -1537,7 +1539,9 @@ function bulkMenuUi(cfg: BotConfig, fromKey = false): { text: string; kb: Inline
     `</blockquote>\n\n` +
     `<blockquote expandable>` +
     `ℹ️ <b>BULK PAYMENT NOTE (TAP TO EXPAND)</b>\n` +
-    `• Scan the UPI QR and <b>manually enter the exact total amount</b> shown on checkout.\n` +
+    (cfg.gatewayPrefillAmount
+      ? `• Scan the UPI QR — the exact total amount is <b>auto-filled</b> on checkout.\n`
+      : `• Scan the UPI QR and <b>manually enter the exact total amount</b> shown on checkout.\n`) +
     `• All unique keys deliver immediately after verification.` +
     `</blockquote>\n\n` +
     `Choose a pack or enter a custom quantity:`;
@@ -1662,9 +1666,10 @@ function buildCheckoutCaption(
 ): string {
   const isBulk = qty > 1;
   const header = isBulk ? `💎 <b>Bulk Checkout (${qty} Keys)</b>` : `⚡ <b>Instant UPI Checkout</b>`;
+  const amountLabel = cfg.gatewayPrefillAmount ? "Amount" : "Amount to Enter";
   const amountLine = isBulk
-    ? `💳 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b> <i>(${qty} × ${fmtInr(unitPrice)})</i>`
-    : `💳 <b>Amount to Enter:</b> <b>${fmtInr(amount)}</b>`;
+    ? `💳 <b>${amountLabel}:</b> <b>${fmtInr(amount)}</b> <i>(${qty} × ${fmtInr(unitPrice)})</i>`
+    : `💳 <b>${amountLabel}:</b> <b>${fmtInr(amount)}</b>`;
 
   const mins = Math.max(1, Math.ceil(remainingSec / 60));
   const expClock = formatIstTimeShort(expiresAt);
@@ -1677,9 +1682,13 @@ function buildCheckoutCaption(
     timerLine = `⚠️ <b>5 MIN LEFT!</b> Complete payment before ${expClock}`;
   }
 
-  const manualAmountNote = cfg.gatewayPrefillAmount
-    ? `📱 Scan QR with any UPI app and confirm exact <b>${fmtInr(amount)}</b>.`
+  const amountNote = cfg.gatewayPrefillAmount
+    ? `⚡ <b>Auto Amount:</b> Scan QR &amp; pay exact <b>${fmtInr(amount)}</b> (auto-filled).`
     : `⚠️ <b>MANUAL AMOUNT:</b> Scan QR &amp; khud exact <b>${fmtInr(amount)}</b> bharna hai!`;
+
+  const step2Line = cfg.gatewayPrefillAmount
+    ? `2. Exact amount <b>${fmtInr(amount)}</b> auto-fill ho jayega — bas UPI PIN daal kar pay karein.\n`
+    : `2. Manually enter <b>${fmtInr(amount)}</b> (kam amount mat bharna — kam pay karne par key nahi milegi).\n`;
 
   return (
     `${header}\n\n` +
@@ -1687,12 +1696,12 @@ function buildCheckoutCaption(
     `🧾 <b>Order ID:</b> <code>${orderId}</code>\n` +
     `${amountLine}\n` +
     `${timerLine}\n` +
-    `${manualAmountNote}` +
+    `${amountNote}` +
     `</blockquote>\n\n` +
     `<blockquote expandable>` +
     `📱 <b>HOW TO PAY (TAP TO EXPAND)</b>\n` +
     `1. Scan this QR in <b>PhonePe, GPay, Paytm, FamPay</b>, or any UPI app.\n` +
-    `2. Manually enter <b>${fmtInr(amount)}</b> (kam amount mat bharna — kam pay karne par key nahi milegi).\n` +
+    `${step2Line}` +
     `3. Order ID <code>${orderId}</code> auto-linked hai — payment hote hi key automatically aa jayegi.\n` +
     `4. Paid already? Tap <b>🔄 Check Payment</b> below. Do NOT pay after expiry!` +
     `</blockquote>`

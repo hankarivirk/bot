@@ -4,7 +4,7 @@ Integrated with **AutoQR / AutoVerify UPI Gateway** (`https://gateway.anujbots.i
 
 ## Railway Environment Variables
 - `BOT_TOKEN`, `ADMIN_ID`, `DATABASE_URL`, `ACCESS_SESSION_SECRET`
-- Pre-set defaults (optional overrides): `GATEWAY_API_URL=https://gateway.anujbots.in/`, `GATEWAY_API_KEY`, `GATEWAY_PREFILL_AMOUNT=false`, `ORDER_TIMEOUT_MIN=5`, `POLL_INTERVAL_SEC=5`
+- Pre-set defaults (optional overrides): `GATEWAY_API_URL=https://gateway.anujbots.in/`, `GATEWAY_API_KEY`, `GATEWAY_PREFILL_AMOUNT=true`, `ORDER_TIMEOUT_MIN=5`, `POLL_INTERVAL_SEC=5`
 - Old Paytm variables (`PAYTM_MID`, `PAYTM_UPI`, `PAYTM_CHECK_API`) are no longer needed and can be removed.
 
 ## Logs Group & Sudo Admins (In-Bot Settings — No Env Needed)

@@ -74,24 +74,25 @@ function readField(obj: Record<string, unknown>, keys: string[]): string {
 }
 
 /**
- * Builds the exact UPI URI matching gram.py:
- *   upi://pay?pa=<upi_id>&cu=INR&tr=<order_id>&tn=<order_id>
- * Preserves literal `@` in `pa` (`safe="@"`) and omits `am` by default so buyer enters amount manually.
+ * Builds the UPI payment URI for gateway orders:
+ *   upi://pay?pa=<upi_id>&am=<amount>&cu=INR&tr=<order_id>&tn=<order_id>
+ * Preserves literal `@` in `pa` (`safe="@"`) and auto-fills `am` by default.
  */
 export function buildGatewayUpiUri(
   upiId: string,
   orderId: string,
   amount: number,
-  prefillAmount = false,
+  prefillAmount = true,
 ): string {
   const safePa = encodeURIComponent(upiId.trim()).replace(/%40/g, "@");
   const safeOid = encodeURIComponent(orderId.trim());
-  const parts = [`pa=${safePa}`, `cu=INR`, `tr=${safeOid}`, `tn=${safeOid}`];
+  const parts = [`pa=${safePa}`];
 
   if (prefillAmount && Number.isFinite(amount) && amount > 0) {
     parts.push(`am=${encodeURIComponent(amount.toFixed(2))}`);
   }
 
+  parts.push(`cu=INR`, `tr=${safeOid}`, `tn=${safeOid}`);
   return `upi://pay?${parts.join("&")}`;
 }
 
