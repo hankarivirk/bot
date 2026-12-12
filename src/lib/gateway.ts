@@ -36,7 +36,7 @@ export type GatewayStatusResult = {
 };
 
 export const DEFAULT_GATEWAY_API_URL = "https://gateway.anujbots.in/";
-export const DEFAULT_GATEWAY_API_KEY = "PAY_deb3437b091ce7c820793600f6e863198a165723915d4de5";
+export const DEFAULT_GATEWAY_API_KEY = "FAM_20eeac8814f2140a4ac5caabaf1ce828218eeac42484238d";
 
 const BROWSER_UA = "Mozilla/5.0";
 
