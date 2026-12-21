@@ -1,5 +1,5 @@
 import http from "node:http";
-import { ensureNeonSchema } from "./db/neon.js";
+import { ensureMongoDb, getMongoUriFromEnv } from "./db/mongo.js";
 import {
   clearTelegramWebhook,
   fetchTelegramUpdates,
@@ -121,8 +121,10 @@ async function main(): Promise<void> {
     console.error("[fatal] BOT_TOKEN environment variable is missing!");
     process.exit(1);
   }
-  if (!process.env["DATABASE_URL"]?.trim()) {
-    console.error("[fatal] DATABASE_URL environment variable is missing!");
+  try {
+    getMongoUriFromEnv();
+  } catch (err) {
+    console.error(`[fatal] ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }
   if (!process.env["ACCESS_SESSION_SECRET"]?.trim()) {
@@ -143,8 +145,8 @@ async function main(): Promise<void> {
     );
   });
 
-  await ensureNeonSchema();
-  console.log("[db] Neon PostgreSQL schema verified.");
+  await ensureMongoDb();
+  console.log("[db] MongoDB Atlas connected & indexes verified.");
 
   const hook = await clearTelegramWebhook(false);
   console.log(

@@ -1,12 +1,14 @@
-# ZimbolaClux Telegram Bot — AutoQR UPI Gateway Edition
+# ZimbolaClux Telegram Bot — MongoDB Atlas + AutoQR Edition
 
-Integrated with **AutoQR / AutoVerify UPI Gateway** (`https://gateway.anujbots.in/autoqr.php` + `autoverify.php`), Neon PostgreSQL direct key sync, DB-configured Logs Group & Sudo Manager, Telegram Article cards, and `🎉` celebration animations on key delivery.
+Integrated with **MongoDB Atlas** (direct key sync with `Pp-main-mongodb.zip` website), **AutoQR / AutoVerify UPI Gateway** (`https://gateway.anujbots.in/autoqr.php` + `autoverify.php` with FamPay key & Auto Amount Fill ON), DB-configured Logs Group & Sudo Manager, Telegram Article cards, and `🎉` celebration animations on key delivery.
 
 ## Railway Environment Variables
-- `BOT_TOKEN`, `ADMIN_ID`, `DATABASE_URL`, `ACCESS_SESSION_SECRET`
-- Pre-set defaults (optional overrides): `GATEWAY_API_URL=https://gateway.anujbots.in/`, `GATEWAY_API_KEY`, `GATEWAY_PREFILL_AMOUNT=true`, `ORDER_TIMEOUT_MIN=5`, `POLL_INTERVAL_SEC=5`
-- Old Paytm variables (`PAYTM_MID`, `PAYTM_UPI`, `PAYTM_CHECK_API`) are no longer needed and can be removed.
+- `BOT_TOKEN`, `ADMIN_ID`, `ACCESS_SESSION_SECRET`
+- `MONGODB_URI` (same MongoDB Atlas URI as Vercel Website — also works if placed in `DATABASE_URL`)
+- Optional override: `MONGODB_DB` (defaults to DB name in URI, or `zimbola`)
+- Pre-set gateway defaults (optional overrides): `GATEWAY_API_URL=https://gateway.anujbots.in/`, `GATEWAY_API_KEY`, `GATEWAY_PREFILL_AMOUNT=true`, `ORDER_TIMEOUT_MIN=5`, `POLL_INTERVAL_SEC=5`
 
-## Logs Group & Sudo Admins (In-Bot Settings — No Env Needed)
-- Open `/admin` → **📣 Logs & Sudo** to configure the dedicated **Logs Group** and **Sudo Admins** live in Neon DB.
-- Or add the bot to your Logs Group and type `/setlog` (works in normal groups, supergroups, and Forum Topics!).
+## MongoDB Atlas Checklist
+1. Create a free **M0** cluster on MongoDB Atlas (`cloud.mongodb.com`).
+2. Under **Network Access**, add `0.0.0.0/0` (Railway & Vercel use dynamic IPs).
+3. Copy the driver connection string (`mongodb+srv://...`) into **both** Vercel (`MONGODB_URI`) and Railway (`MONGODB_URI`).

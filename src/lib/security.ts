@@ -1,5 +1,5 @@
-import { webcrypto } from "node:crypto";
-import type { NeonQueryFunction } from "@neondatabase/serverless";
+import { randomUUID, webcrypto } from "node:crypto";
+import type { MongoCollections } from "../db/mongo.js";
 
 const LICENSE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars (exact divisor of 256 -> unbiased)
 const AUDIT_FLOOD_MAX_PER_WINDOW = 30;
@@ -59,7 +59,7 @@ export async function encryptKeyForStorage(plainKey: string): Promise<string> {
 }
 
 export async function logAuditEvent(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   params: {
     eventType: string;
     actor: "user" | "admin" | "bot" | "system";
@@ -72,39 +72,35 @@ export async function logAuditEvent(
 ): Promise<void> {
   try {
     const normalizedIp = params.ip ?? null;
+    const tenMinAgoIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 
-    const recentRows = (await sql`
-      SELECT COUNT(*)::int AS cnt
-      FROM public.audit_logs
-      WHERE event_type = ${params.eventType}
-        AND ip IS NOT DISTINCT FROM ${normalizedIp}
-        AND created_at > now() - interval '10 minutes'
-    `) as { cnt: number }[];
+    const recentCount = await mongo.auditLogs.countDocuments({
+      event_type: params.eventType,
+      ip: normalizedIp,
+      created_at: { $gt: tenMinAgoIso },
+    });
 
-    if (Number(recentRows[0]?.cnt ?? 0) >= AUDIT_FLOOD_MAX_PER_WINDOW) {
+    if (recentCount >= AUDIT_FLOOD_MAX_PER_WINDOW) {
       return;
     }
 
-    await sql`
-      INSERT INTO public.audit_logs (event_type, actor, severity, key_id, summary, ip, user_agent)
-      VALUES (
-        ${params.eventType},
-        ${params.actor},
-        ${params.severity ?? "info"},
-        ${params.keyId ?? null}::uuid,
-        ${params.summary.slice(0, 300)},
-        ${normalizedIp},
-        ${params.userAgent ? params.userAgent.slice(0, 300) : null}
-      )
-    `;
+    await mongo.auditLogs.insertOne({
+      id: randomUUID(),
+      event_type: params.eventType,
+      actor: params.actor,
+      severity: params.severity ?? "info",
+      key_id: params.keyId ?? null,
+      summary: params.summary.slice(0, 300),
+      ip: normalizedIp,
+      user_agent: params.userAgent ? params.userAgent.slice(0, 300) : null,
+      created_at: new Date().toISOString(),
+    });
 
     const now = Date.now();
     if (now - lastAuditCleanupAt >= AUDIT_CLEANUP_INTERVAL_MS) {
       lastAuditCleanupAt = now;
-      await sql`
-        DELETE FROM public.audit_logs
-        WHERE created_at < now() - interval '90 days'
-      `;
+      const ninetyDaysAgoIso = new Date(now - 90 * 24 * 60 * 60 * 1000).toISOString();
+      await mongo.auditLogs.deleteMany({ created_at: { $lt: ninetyDaysAgoIso } });
     }
   } catch {
     // Non-fatal

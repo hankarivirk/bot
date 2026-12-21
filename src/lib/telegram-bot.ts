@@ -1,9 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { webcrypto } from "node:crypto";
-import type { NeonQueryFunction } from "@neondatabase/serverless";
-import { ensureNeonSchema, type AppSettingRow } from "../db/neon.js";
+import { randomUUID, webcrypto } from "node:crypto";
+import {
+  ensureMongoDb,
+  isMongoDuplicateKeyError,
+  type BotOrderRow,
+  type BotUserRow,
+  type MongoCollections,
+} from "../db/mongo.js";
 import {
   encryptKeyForStorage,
   generateRandomLicenseKey,
@@ -20,6 +25,10 @@ import {
   verifyGatewayConnection,
   type GatewayConfig,
 } from "./gateway.js";
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 // ============================================================================
 // Configuration (read dynamically from process.env)
@@ -215,22 +224,25 @@ function parseSudoIds(raw: string | null | undefined): Set<string> {
 }
 
 export async function getEffectiveBotConfig(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
 ): Promise<BotConfig> {
   const base = getBotConfig();
   try {
-    const rows = (await sql`
-      SELECT key, value FROM public.app_settings
-      WHERE key IN (
-        'single_price',
-        'bulk_price',
-        'bot_logs_group_id',
-        'bot_logs_group_title',
-        'bot_logs_topic_id',
-        'bot_logs_also_dm',
-        'bot_sudo_ids'
-      )
-    `) as Pick<AppSettingRow, "key" | "value">[];
+    const rows = await mongo.appSettings
+      .find({
+        key: {
+          $in: [
+            "single_price",
+            "bulk_price",
+            "bot_logs_group_id",
+            "bot_logs_group_title",
+            "bot_logs_topic_id",
+            "bot_logs_also_dm",
+            "bot_sudo_ids",
+          ],
+        },
+      })
+      .toArray();
     let singlePrice = base.singlePrice;
     let bulkPrice = base.bulkPrice;
     let logsGroupId = "";
@@ -277,45 +289,44 @@ export async function getEffectiveBotConfig(
 }
 
 async function saveAppSetting(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   key: string,
   value: string,
 ): Promise<void> {
-  await sql`
-    INSERT INTO public.app_settings (key, value, updated_at)
-    VALUES (${key}, ${value}, now())
-    ON CONFLICT (key)
-    DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
-  `;
+  await mongo.appSettings.updateOne(
+    { key },
+    { $set: { key, value, updated_at: new Date().toISOString() } },
+    { upsert: true },
+  );
 }
 
 async function saveLogsGroupConfig(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   chatId: string,
   title: string,
   topicId: number | null,
 ): Promise<void> {
   await Promise.all([
-    saveAppSetting(sql, "bot_logs_group_id", chatId.trim()),
-    saveAppSetting(sql, "bot_logs_group_title", (title || "Logs Group").trim().slice(0, 120)),
-    saveAppSetting(sql, "bot_logs_topic_id", topicId && topicId > 0 ? String(topicId) : ""),
+    saveAppSetting(mongo, "bot_logs_group_id", chatId.trim()),
+    saveAppSetting(mongo, "bot_logs_group_title", (title || "Logs Group").trim().slice(0, 120)),
+    saveAppSetting(mongo, "bot_logs_topic_id", topicId && topicId > 0 ? String(topicId) : ""),
   ]);
 }
 
-async function clearLogsGroupConfig(sql: NeonQueryFunction<false, false>): Promise<void> {
+async function clearLogsGroupConfig(mongo: MongoCollections): Promise<void> {
   await Promise.all([
-    saveAppSetting(sql, "bot_logs_group_id", ""),
-    saveAppSetting(sql, "bot_logs_group_title", ""),
-    saveAppSetting(sql, "bot_logs_topic_id", ""),
+    saveAppSetting(mongo, "bot_logs_group_id", ""),
+    saveAppSetting(mongo, "bot_logs_group_title", ""),
+    saveAppSetting(mongo, "bot_logs_topic_id", ""),
   ]);
 }
 
 async function saveSudoIds(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   sudoIds: Set<string>,
 ): Promise<void> {
   const arr = Array.from(sudoIds).filter((id) => /^\d+$/.test(id));
-  await saveAppSetting(sql, "bot_sudo_ids", JSON.stringify(arr));
+  await saveAppSetting(mongo, "bot_sudo_ids", JSON.stringify(arr));
 }
 
 export async function getWebhookSecretToken(): Promise<string> {
@@ -879,7 +890,7 @@ function parseVideoRef(rawInput: string): ParsedVideoRef | null {
 }
 
 async function getVideoRef(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   slot: VideoSlot,
 ): Promise<string> {
   const cached = videoRefCache.get(slot);
@@ -887,10 +898,8 @@ async function getVideoRef(
 
   const meta = VIDEO_SLOTS[slot];
   try {
-    const rows = (await sql`
-      SELECT value FROM public.app_settings WHERE key = ${meta.dbKey} LIMIT 1
-    `) as Pick<AppSettingRow, "value">[];
-    const dbVal = (rows[0]?.value ?? "").trim();
+    const row = await mongo.appSettings.findOne({ key: meta.dbKey });
+    const dbVal = (row?.value ?? "").trim();
     if (dbVal) {
       videoRefCache.set(slot, dbVal);
       return dbVal;
@@ -911,7 +920,7 @@ async function getVideoRef(
 }
 
 async function saveVideoRef(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   slot: VideoSlot,
   refValue: string,
 ): Promise<void> {
@@ -919,23 +928,22 @@ async function saveVideoRef(
   if (!clean) return;
   videoRefCache.set(slot, clean);
   const meta = VIDEO_SLOTS[slot];
-  await sql`
-    INSERT INTO public.app_settings (key, value, updated_at)
-    VALUES (${meta.dbKey}, ${clean}, now())
-    ON CONFLICT (key)
-    DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
-  `;
+  await mongo.appSettings.updateOne(
+    { key: meta.dbKey },
+    { $set: { key: meta.dbKey, value: clean, updated_at: new Date().toISOString() } },
+    { upsert: true },
+  );
 }
 
 async function sendTutorialVideo(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   botToken: string,
   chatId: number | string,
   slot: VideoSlot,
   caption?: string,
   replyMarkup?: InlineKeyboard,
 ): Promise<boolean> {
-  const rawRef = await getVideoRef(sql, slot);
+  const rawRef = await getVideoRef(mongo, slot);
   const parsed = parseVideoRef(rawRef);
   if (!parsed) return false;
 
@@ -997,7 +1005,7 @@ function afterKeyIosCaption(websiteUrl = "https://zimbolaclux.shop"): string {
 }
 
 async function sendAfterKeySetupVideos(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   botToken: string,
   chatId: number | string,
   websiteUrl = "https://zimbolaclux.shop",
@@ -1008,11 +1016,11 @@ async function sendAfterKeySetupVideos(
     inline_keyboard: [[btnUrl("🌐 Open Website", websiteUrl, "primary")]],
   };
   try {
-    const iosRef = await getVideoRef(sql, "after_key_ios");
+    const iosRef = await getVideoRef(mongo, "after_key_ios");
     const hasIos = Boolean(parseVideoRef(iosRef));
 
     androidSent = await sendTutorialVideo(
-      sql,
+      mongo,
       botToken,
       chatId,
       "after_key_android",
@@ -1022,7 +1030,7 @@ async function sendAfterKeySetupVideos(
 
     if (hasIos) {
       iosSent = await sendTutorialVideo(
-        sql,
+        mongo,
         botToken,
         chatId,
         "after_key_ios",
@@ -1037,15 +1045,13 @@ async function sendAfterKeySetupVideos(
 }
 
 async function getSupportUrl(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   cfg: BotConfig,
 ): Promise<string> {
   try {
-    const rows = (await sql`
-      SELECT value FROM public.app_settings WHERE key = 'telegram_support_url' LIMIT 1
-    `) as Pick<AppSettingRow, "value">[];
-    if (rows[0]?.value) {
-      return normalizeBotUrl(rows[0].value, "");
+    const row = await mongo.appSettings.findOne({ key: "telegram_support_url" });
+    if (row?.value) {
+      return normalizeBotUrl(row.value, "");
     }
   } catch {
     // Fallback to env
@@ -1112,46 +1118,8 @@ function pruneAntiSpamMaps(nowMs: number): void {
 }
 
 // ============================================================================
-// Neon DB Helpers for Bot Users, Seller Links & Orders
+// MongoDB Atlas Helpers for Bot Users, Seller Links & Orders
 // ============================================================================
-type BotUserRow = {
-  user_id: string;
-  username: string | null;
-  first_name: string | null;
-  ref_code: string | null;
-  pending_state: string | null;
-  state_data: Record<string, unknown> | null;
-  is_blocked: boolean;
-  first_seen: string;
-  last_seen: string;
-};
-
-type BotOrderRow = {
-  order_id: string;
-  user_id: string;
-  username: string | null;
-  quantity: number;
-  unit_price: string;
-  amount: string;
-  order_type: string;
-  ref_code: string | null;
-  status: string;
-  txn_id: string | null;
-  delivered_keys: string[] | null;
-  created_at: string;
-  paid_at: string | null;
-  qr_chat_id: string | null;
-  qr_msg_id: string | null;
-  payment_session_id?: string | null;
-  payu_invoice?: string | null;
-  payu_link?: string | null;
-  upi_uri?: string | null;
-  expires_at?: string | null;
-  warn_first_sent?: boolean | null;
-  warn_1m_sent?: boolean | null;
-  warn_msg_id?: string | null;
-  qr_is_photo?: boolean | null;
-};
 
 function newOrderId(): string {
   const now = new Date();
@@ -1189,7 +1157,7 @@ function parseOrderKeys(order: BotOrderRow): string[] {
 }
 
 async function upsertBotUser(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   user: TgUser,
   refCode?: string | null,
 ): Promise<BotUserRow> {
@@ -1199,129 +1167,162 @@ async function upsertBotUser(
 
   let validRef: string | null = null;
   if (refCode) {
-    const linkRows = (await sql`
-      SELECT code FROM public.bot_seller_links
-      WHERE UPPER(code) = UPPER(${refCode.trim()}) AND is_active = true
-      LIMIT 1
-    `) as { code: string }[];
-    validRef = linkRows[0]?.code ?? null;
+    const cleanRef = refCode.trim();
+    const linkRow = await mongo.botSellerLinks.findOne({
+      code: { $regex: `^${escapeRegex(cleanRef)}$`, $options: "i" },
+      is_active: true,
+    });
+    validRef = linkRow?.code ?? null;
   }
 
-  const existingRows = (await sql`
-    SELECT * FROM public.bot_users WHERE user_id = ${uid}::bigint LIMIT 1
-  `) as BotUserRow[];
-  const existing = existingRows[0];
+  const nowIso = new Date().toISOString();
+  const existing = await mongo.botUsers.findOne({ user_id: uid });
 
   if (!existing) {
-    const inserted = (await sql`
-      INSERT INTO public.bot_users (user_id, username, first_name, ref_code, is_blocked)
-      VALUES (${uid}::bigint, ${uname}, ${fname}, ${validRef}, false)
-      RETURNING *
-    `) as BotUserRow[];
-    return inserted[0]!;
+    const doc: BotUserRow = {
+      user_id: uid,
+      username: uname,
+      first_name: fname,
+      ref_code: validRef,
+      pending_state: null,
+      state_data: null,
+      is_blocked: false,
+      first_seen: nowIso,
+      last_seen: nowIso,
+    };
+    await mongo.botUsers.insertOne(doc);
+    return doc;
   }
 
   let nextRef = existing.ref_code;
   if (validRef && !nextRef) {
     nextRef = validRef;
   } else if (validRef && nextRef !== validRef) {
-    const paidRows = (await sql`
-      SELECT 1 AS ok FROM public.bot_orders
-      WHERE user_id = ${uid}::bigint AND status = 'paid'
-      LIMIT 1
-    `) as { ok: number }[];
-    if (paidRows.length === 0) {
+    const hasPaid = await mongo.botOrders.findOne(
+      { user_id: uid, status: "paid" },
+      { projection: { order_id: 1 } },
+    );
+    if (!hasPaid) {
       nextRef = validRef;
     }
   }
 
-  const updated = (await sql`
-    UPDATE public.bot_users
-    SET
-      username = ${uname},
-      first_name = ${fname},
-      ref_code = ${nextRef},
-      is_blocked = false,
-      last_seen = now()
-    WHERE user_id = ${uid}::bigint
-    RETURNING *
-  `) as BotUserRow[];
-  return updated[0]!;
+  const updated = await mongo.botUsers.findOneAndUpdate(
+    { user_id: uid },
+    {
+      $set: {
+        username: uname,
+        first_name: fname,
+        ref_code: nextRef,
+        is_blocked: false,
+        last_seen: nowIso,
+      },
+    },
+    { returnDocument: "after" },
+  );
+  return (
+    updated ?? {
+      ...existing,
+      username: uname,
+      first_name: fname,
+      ref_code: nextRef,
+      is_blocked: false,
+      last_seen: nowIso,
+    }
+  );
 }
 
 async function setBotUserState(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   userId: number | string,
   state: string | null,
   stateData: Record<string, unknown> | null = null,
 ): Promise<void> {
-  const jsonStr = stateData ? JSON.stringify(stateData) : null;
-  await sql`
-    UPDATE public.bot_users
-    SET pending_state = ${state}, state_data = ${jsonStr}::jsonb
-    WHERE user_id = ${String(userId)}::bigint
-  `;
+  const cleanData = stateData
+    ? (JSON.parse(JSON.stringify(stateData)) as Record<string, unknown>)
+    : null;
+  await mongo.botUsers.updateOne(
+    { user_id: String(userId) },
+    { $set: { pending_state: state, state_data: cleanData } },
+  );
 }
 
-async function getGlobalStats(sql: NeonQueryFunction<false, false>) {
-  const uRows = (await sql`
-    SELECT
-      COUNT(*)::int AS total_users,
-      COUNT(*) FILTER (WHERE is_blocked = true)::int AS blocked_users
-    FROM public.bot_users
-  `) as { total_users: number; blocked_users: number }[];
+async function getGlobalStats(mongo: MongoCollections) {
+  const [totalUsers, blockedUsers, activeLinks, orders] = await Promise.all([
+    mongo.botUsers.countDocuments({}),
+    mongo.botUsers.countDocuments({ is_blocked: true }),
+    mongo.botSellerLinks.countDocuments({ is_active: true }),
+    mongo.botOrders
+      .find(
+        {},
+        {
+          projection: {
+            status: 1,
+            user_id: 1,
+            order_type: 1,
+            quantity: 1,
+            amount: 1,
+            paid_at: 1,
+          },
+        },
+      )
+      .toArray(),
+  ]);
 
-  const lRows = (await sql`
-    SELECT COUNT(*)::int AS active_links
-    FROM public.bot_seller_links
-    WHERE is_active = true
-  `) as { active_links: number }[];
+  const cutoff24hMs = Date.now() - 24 * 60 * 60 * 1000;
+  let paidOrders = 0;
+  const buyerSet = new Set<string>();
+  let singleOrders = 0;
+  let bulkOrders = 0;
+  let totalKeys = 0;
+  let totalRevenue = 0;
+  let pendingOrders = 0;
+  let failedDeliveries = 0;
+  let orders24h = 0;
+  let keys24h = 0;
+  let revenue24h = 0;
 
-  const oRows = (await sql`
-    SELECT
-      COUNT(*) FILTER (WHERE status = 'paid')::int AS paid_orders,
-      COUNT(DISTINCT user_id) FILTER (WHERE status = 'paid')::int AS total_buyers,
-      COUNT(*) FILTER (WHERE status = 'paid' AND order_type = 'single')::int AS single_orders,
-      COUNT(*) FILTER (WHERE status = 'paid' AND order_type = 'bulk')::int AS bulk_orders,
-      COALESCE(SUM(quantity) FILTER (WHERE status = 'paid'), 0)::int AS total_keys,
-      COALESCE(SUM(amount) FILTER (WHERE status = 'paid'), 0)::float8 AS total_revenue,
-      COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_orders,
-      COUNT(*) FILTER (WHERE status = 'delivery_failed')::int AS failed_deliveries,
-      COUNT(*) FILTER (WHERE status = 'paid' AND paid_at >= now() - interval '24 hours')::int AS orders_24h,
-      COALESCE(SUM(quantity) FILTER (WHERE status = 'paid' AND paid_at >= now() - interval '24 hours'), 0)::int AS keys_24h,
-      COALESCE(SUM(amount) FILTER (WHERE status = 'paid' AND paid_at >= now() - interval '24 hours'), 0)::float8 AS revenue_24h
-    FROM public.bot_orders
-  `) as {
-    paid_orders: number;
-    total_buyers: number;
-    single_orders: number;
-    bulk_orders: number;
-    total_keys: number;
-    total_revenue: number;
-    pending_orders: number;
-    failed_deliveries: number;
-    orders_24h: number;
-    keys_24h: number;
-    revenue_24h: number;
-  }[];
+  for (const o of orders) {
+    if (o.status === "pending") {
+      pendingOrders += 1;
+    } else if (o.status === "delivery_failed") {
+      failedDeliveries += 1;
+    } else if (o.status === "paid") {
+      const qty = Number(o.quantity) || 0;
+      const amt = Number(o.amount) || 0;
+      paidOrders += 1;
+      buyerSet.add(String(o.user_id));
+      if (o.order_type === "single") singleOrders += 1;
+      else if (o.order_type === "bulk") bulkOrders += 1;
+      totalKeys += qty;
+      totalRevenue += amt;
+      if (o.paid_at) {
+        const paidMs = new Date(o.paid_at).getTime();
+        if (Number.isFinite(paidMs) && paidMs >= cutoff24hMs) {
+          orders24h += 1;
+          keys24h += qty;
+          revenue24h += amt;
+        }
+      }
+    }
+  }
 
-  const u = uRows[0] ?? { total_users: 0, blocked_users: 0 };
-  const l = lRows[0] ?? { active_links: 0 };
-  const o = oRows[0] ?? {
-    paid_orders: 0,
-    total_buyers: 0,
-    single_orders: 0,
-    bulk_orders: 0,
-    total_keys: 0,
-    total_revenue: 0,
-    pending_orders: 0,
-    failed_deliveries: 0,
-    orders_24h: 0,
-    keys_24h: 0,
-    revenue_24h: 0,
+  return {
+    total_users: totalUsers,
+    blocked_users: blockedUsers,
+    active_links: activeLinks,
+    paid_orders: paidOrders,
+    total_buyers: buyerSet.size,
+    single_orders: singleOrders,
+    bulk_orders: bulkOrders,
+    total_keys: totalKeys,
+    total_revenue: Math.round(totalRevenue * 100) / 100,
+    pending_orders: pendingOrders,
+    failed_deliveries: failedDeliveries,
+    orders_24h: orders24h,
+    keys_24h: keys24h,
+    revenue_24h: Math.round(revenue24h * 100) / 100,
   };
-
-  return { ...u, ...l, ...o };
 }
 
 type SellerLinkStat = {
@@ -1338,87 +1339,140 @@ type SellerLinkStat = {
 };
 
 async function listSellerLinksWithStats(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
 ): Promise<SellerLinkStat[]> {
-  const rows = (await sql`
-    SELECT
-      l.code,
-      l.name,
-      l.created_at,
-      COALESCE(u.total_users, 0)::int AS total_users,
-      COALESCE(o.total_buyers, 0)::int AS total_buyers,
-      COALESCE(o.paid_orders, 0)::int AS paid_orders,
-      COALESCE(o.single_orders, 0)::int AS single_orders,
-      COALESCE(o.bulk_orders, 0)::int AS bulk_orders,
-      COALESCE(o.total_keys, 0)::int AS total_keys,
-      COALESCE(o.total_revenue, 0)::float8 AS total_revenue
-    FROM public.bot_seller_links l
-    LEFT JOIN (
-      SELECT ref_code, COUNT(*)::int AS total_users
-      FROM public.bot_users
-      WHERE ref_code IS NOT NULL
-      GROUP BY ref_code
-    ) u ON u.ref_code = l.code
-    LEFT JOIN (
-      SELECT
-        ref_code,
-        COUNT(*)::int AS paid_orders,
-        COUNT(DISTINCT user_id)::int AS total_buyers,
-        COUNT(*) FILTER (WHERE order_type = 'single')::int AS single_orders,
-        COUNT(*) FILTER (WHERE order_type = 'bulk')::int AS bulk_orders,
-        COALESCE(SUM(quantity), 0)::int AS total_keys,
-        COALESCE(SUM(amount), 0)::float8 AS total_revenue
-      FROM public.bot_orders
-      WHERE status = 'paid' AND ref_code IS NOT NULL
-      GROUP BY ref_code
-    ) o ON o.ref_code = l.code
-    WHERE l.is_active = true
-    ORDER BY l.created_at DESC
-  `) as SellerLinkStat[];
-  return rows;
+  const [links, users, orders] = await Promise.all([
+    mongo.botSellerLinks.find({ is_active: true }).sort({ created_at: -1 }).toArray(),
+    mongo.botUsers
+      .find({ ref_code: { $ne: null } }, { projection: { ref_code: 1 } })
+      .toArray(),
+    mongo.botOrders
+      .find(
+        { status: "paid", ref_code: { $ne: null } },
+        {
+          projection: {
+            ref_code: 1,
+            user_id: 1,
+            order_type: 1,
+            quantity: 1,
+            amount: 1,
+          },
+        },
+      )
+      .toArray(),
+  ]);
+
+  const userCountMap = new Map<string, number>();
+  for (const u of users) {
+    if (!u.ref_code) continue;
+    userCountMap.set(u.ref_code, (userCountMap.get(u.ref_code) ?? 0) + 1);
+  }
+
+  type Agg = {
+    buyers: Set<string>;
+    paid_orders: number;
+    single_orders: number;
+    bulk_orders: number;
+    total_keys: number;
+    total_revenue: number;
+  };
+  const orderAggMap = new Map<string, Agg>();
+  for (const o of orders) {
+    if (!o.ref_code) continue;
+    let a = orderAggMap.get(o.ref_code);
+    if (!a) {
+      a = {
+        buyers: new Set<string>(),
+        paid_orders: 0,
+        single_orders: 0,
+        bulk_orders: 0,
+        total_keys: 0,
+        total_revenue: 0,
+      };
+      orderAggMap.set(o.ref_code, a);
+    }
+    a.buyers.add(String(o.user_id));
+    a.paid_orders += 1;
+    if (o.order_type === "single") a.single_orders += 1;
+    else if (o.order_type === "bulk") a.bulk_orders += 1;
+    a.total_keys += Number(o.quantity) || 0;
+    a.total_revenue += Number(o.amount) || 0;
+  }
+
+  return links.map((l) => {
+    const a = orderAggMap.get(l.code);
+    return {
+      code: l.code,
+      name: l.name,
+      created_at: l.created_at,
+      total_users: userCountMap.get(l.code) ?? 0,
+      total_buyers: a ? a.buyers.size : 0,
+      paid_orders: a ? a.paid_orders : 0,
+      single_orders: a ? a.single_orders : 0,
+      bulk_orders: a ? a.bulk_orders : 0,
+      total_keys: a ? a.total_keys : 0,
+      total_revenue: a ? Math.round(a.total_revenue * 100) / 100 : 0,
+    };
+  });
 }
 
 async function getSellerLinkStats(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   code: string,
 ): Promise<SellerLinkStat | null> {
-  const rows = (await sql`
-    SELECT
-      l.code,
-      l.name,
-      l.created_at,
-      (SELECT COUNT(*)::int FROM public.bot_users WHERE ref_code = l.code) AS total_users,
-      COALESCE(o.total_buyers, 0)::int AS total_buyers,
-      COALESCE(o.paid_orders, 0)::int AS paid_orders,
-      COALESCE(o.single_orders, 0)::int AS single_orders,
-      COALESCE(o.bulk_orders, 0)::int AS bulk_orders,
-      COALESCE(o.total_keys, 0)::int AS total_keys,
-      COALESCE(o.total_revenue, 0)::float8 AS total_revenue
-    FROM public.bot_seller_links l
-    LEFT JOIN (
-      SELECT
-        ref_code,
-        COUNT(*)::int AS paid_orders,
-        COUNT(DISTINCT user_id)::int AS total_buyers,
-        COUNT(*) FILTER (WHERE order_type = 'single')::int AS single_orders,
-        COUNT(*) FILTER (WHERE order_type = 'bulk')::int AS bulk_orders,
-        COALESCE(SUM(quantity), 0)::int AS total_keys,
-        COALESCE(SUM(amount), 0)::float8 AS total_revenue
-      FROM public.bot_orders
-      WHERE status = 'paid' AND ref_code = ${code}
-      GROUP BY ref_code
-    ) o ON o.ref_code = l.code
-    WHERE l.code = ${code}
-    LIMIT 1
-  `) as SellerLinkStat[];
-  return rows[0] ?? null;
+  const link = await mongo.botSellerLinks.findOne({ code });
+  if (!link) return null;
+
+  const [totalUsers, orders] = await Promise.all([
+    mongo.botUsers.countDocuments({ ref_code: code }),
+    mongo.botOrders
+      .find(
+        { status: "paid", ref_code: code },
+        {
+          projection: {
+            user_id: 1,
+            order_type: 1,
+            quantity: 1,
+            amount: 1,
+          },
+        },
+      )
+      .toArray(),
+  ]);
+
+  const buyers = new Set<string>();
+  let singleOrders = 0;
+  let bulkOrders = 0;
+  let totalKeys = 0;
+  let totalRevenue = 0;
+
+  for (const o of orders) {
+    buyers.add(String(o.user_id));
+    if (o.order_type === "single") singleOrders += 1;
+    else if (o.order_type === "bulk") bulkOrders += 1;
+    totalKeys += Number(o.quantity) || 0;
+    totalRevenue += Number(o.amount) || 0;
+  }
+
+  return {
+    code: link.code,
+    name: link.name,
+    created_at: link.created_at,
+    total_users: totalUsers,
+    total_buyers: buyers.size,
+    paid_orders: orders.length,
+    single_orders: singleOrders,
+    bulk_orders: bulkOrders,
+    total_keys: totalKeys,
+    total_revenue: Math.round(totalRevenue * 100) / 100,
+  };
 }
 
 // ============================================================================
-// Direct Neon Access Key Generation (shares public.access_keys directly!)
+// Direct MongoDB Access Key Generation (shares access_keys with Website!)
 // ============================================================================
-async function generateDirectNeonKeys(
-  sql: NeonQueryFunction<false, false>,
+async function generateDirectMongoKeys(
+  mongo: MongoCollections,
   quantity: number,
   label: string,
   days: number,
@@ -1439,15 +1493,35 @@ async function generateDirectNeonKeys(
       const keyHash = await sha256Hex(candidate);
       const keyEnc = await encryptKeyForStorage(candidate);
       try {
-        await sql`
-          INSERT INTO public.access_keys (key_hash, key_enc, key_plain, key_label, is_custom, expires_at)
-          VALUES (${keyHash}, ${keyEnc}, NULL, ${itemLabel}, false, ${expiresAt}::timestamptz)
-        `;
+        await mongo.accessKeys.insertOne({
+          id: randomUUID(),
+          key_hash: keyHash,
+          key_enc: keyEnc,
+          key_plain: null,
+          key_label: itemLabel,
+          is_custom: false,
+          is_paused: false,
+          paused_at: null,
+          claimed_device_hash: null,
+          session_token_hash: null,
+          prev_session_token_hash: null,
+          prev_token_expires_at: null,
+          device_sig_hash: null,
+          device_fp_hash: null,
+          claimed_at: null,
+          last_seen_at: null,
+          expires_at: expiresAt,
+          login_count: 0,
+          user_name: null,
+          user_ip: null,
+          user_agent: null,
+          device_info: null,
+          created_at: new Date().toISOString(),
+        });
         createdKey = candidate;
         break;
       } catch (err) {
-        const code = (err as { code?: string })?.code;
-        if (code === "23505") continue;
+        if (isMongoDuplicateKeyError(err)) continue;
         throw err;
       }
     }
@@ -1458,7 +1532,7 @@ async function generateDirectNeonKeys(
     keys.push(createdKey);
   }
 
-  await logAuditEvent(sql, {
+  await logAuditEvent(mongo, {
     eventType: "bot_key_generated",
     actor: "bot",
     severity: "info",
@@ -1586,9 +1660,9 @@ function guideArticleUi(cfg: BotConfig, supportUrl: string): { text: string; kb:
 }
 
 async function adminHomeUi(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
 ): Promise<{ text: string; kb: InlineKeyboard }> {
-  const st = await getGlobalStats(sql);
+  const st = await getGlobalStats(mongo);
   const text =
     `👑 <b>ADMIN COMMAND CENTER</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n\n` +
@@ -1740,7 +1814,7 @@ function buildExpiredKb(order: BotOrderRow): InlineKeyboard {
 }
 
 async function sendPaymentQr(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   cfg: BotConfig,
   user: TgUser,
   requestedQty: number,
@@ -1797,12 +1871,11 @@ async function sendPaymentQr(
     const admin = isAdminUser(user.id, cfg);
 
     // 2. Check if user ALREADY has an active non-expired pending QR — reuse it instead of spamming new QRs!
-    const existingPending = (await sql`
-      SELECT * FROM public.bot_orders
-      WHERE user_id = ${uid}::bigint AND status = 'pending'
-      ORDER BY created_at DESC
-      LIMIT 5
-    `) as BotOrderRow[];
+    const existingPending = await mongo.botOrders
+      .find({ user_id: uid, status: "pending" })
+      .sort({ created_at: -1 })
+      .limit(5)
+      .toArray();
 
     let liveOrder: BotOrderRow | null = null;
     const staleOrders: BotOrderRow[] = [];
@@ -1872,14 +1945,22 @@ async function sendPaymentQr(
         return;
       }
 
-      const rateRows = (await sql`
-        SELECT
-          COUNT(*) FILTER (WHERE status IN ('expired', 'cancelled') AND created_at > now() - interval '24 hours')::int AS unpaid_24h,
-          MAX(created_at) AS last_order_at
-        FROM public.bot_orders
-        WHERE user_id = ${uid}::bigint
-      `) as { unpaid_24h: number; last_order_at: string | null }[];
-      const r = rateRows[0];
+      const dayAgoIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const [unpaid24h, latestOrd] = await Promise.all([
+        mongo.botOrders.countDocuments({
+          user_id: uid,
+          status: { $in: ["expired", "cancelled"] },
+          created_at: { $gt: dayAgoIso },
+        }),
+        mongo.botOrders.findOne(
+          { user_id: uid },
+          { sort: { created_at: -1 }, projection: { created_at: 1 } },
+        ),
+      ]);
+      const r = {
+        unpaid_24h: unpaid24h,
+        last_order_at: latestOrd?.created_at ?? null,
+      };
 
       if (r && Number(r.unpaid_24h) >= cfg.maxUnpaidPerDay) {
         await notifyBusyOrBlocked(
@@ -1910,13 +1991,11 @@ async function sendPaymentQr(
 
     // Expire any stale (already past-expiry) pending rows cleanly before creating new QR
     for (const old of staleOrders) {
-      const updated = (await sql`
-        UPDATE public.bot_orders
-        SET status = 'expired'
-        WHERE order_id = ${old.order_id} AND status = 'pending'
-        RETURNING order_id
-      `) as { order_id: string }[];
-      if (updated.length > 0) {
+      const updRes = await mongo.botOrders.updateOne(
+        { order_id: old.order_id, status: "pending" },
+        { $set: { status: "expired" } },
+      );
+      if (updRes.modifiedCount > 0) {
         lastGatewayOrderCheckMap.delete(old.order_id);
         underpaidNotifiedOrders.delete(old.order_id);
         await deleteMsg(cfg.botToken, old.qr_chat_id, old.warn_msg_id);
@@ -1934,10 +2013,11 @@ async function sendPaymentQr(
     const amount = Math.round(unitPrice * qty * 100) / 100;
     const orderType = isBulk ? "bulk" : "single";
 
-    const userRows = (await sql`
-      SELECT ref_code FROM public.bot_users WHERE user_id = ${uid}::bigint LIMIT 1
-    `) as { ref_code: string | null }[];
-    const refCode = userRows[0]?.ref_code ?? null;
+    const userDoc = await mongo.botUsers.findOne(
+      { user_id: uid },
+      { projection: { ref_code: 1 } },
+    );
+    const refCode = userDoc?.ref_code ?? null;
 
     const gwCfg = toGatewayConfig(cfg);
     const qrRes = await createGatewayOrderQr(gwCfg, { amount, note: `u${uid}` });
@@ -1989,36 +2069,36 @@ async function sendPaymentQr(
     // Record successful QR creation timestamp for instant in-memory cooldown enforcement
     userLastQrAtMap.set(uid, Date.now());
 
-    await sql`
-      INSERT INTO public.bot_orders (
-        order_id, user_id, username, quantity, unit_price, amount,
-        order_type, ref_code, status, qr_chat_id, qr_msg_id,
-        upi_uri, expires_at, qr_is_photo
-      )
-      VALUES (
-        ${orderId},
-        ${uid}::bigint,
-        ${user.username ?? null},
-        ${qty},
-        ${unitPrice},
-        ${effectiveAmount},
-        ${orderType},
-        ${refCode},
-        'pending',
-        ${String(sent.chat.id)}::bigint,
-        ${String(sent.message_id)}::bigint,
-        ${qrRes.upiUri},
-        ${expiresAt.toISOString()}::timestamptz,
-        true
-      )
-    `;
+    await mongo.botOrders.insertOne({
+      order_id: orderId,
+      user_id: uid,
+      username: user.username ?? null,
+      quantity: qty,
+      unit_price: String(unitPrice),
+      amount: String(effectiveAmount),
+      order_type: orderType,
+      ref_code: refCode,
+      status: "pending",
+      txn_id: null,
+      delivered_keys: null,
+      created_at: new Date().toISOString(),
+      paid_at: null,
+      qr_chat_id: String(sent.chat.id),
+      qr_msg_id: String(sent.message_id),
+      upi_uri: qrRes.upiUri,
+      expires_at: expiresAt.toISOString(),
+      warn_first_sent: false,
+      warn_1m_sent: false,
+      warn_msg_id: null,
+      qr_is_photo: true,
+    });
   } finally {
     activeQrGenUsers.delete(uid);
   }
 }
 
 async function deliverOrder(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   cfg: BotConfig,
   order: BotOrderRow,
   txnId: string | null,
@@ -2028,18 +2108,20 @@ async function deliverOrder(
 ): Promise<boolean> {
   const orderId = order.order_id;
 
+  const paidAtIso = order.paid_at ?? new Date().toISOString();
   if (!retryMode) {
     try {
-      const claimed = (await sql`
-        UPDATE public.bot_orders
-        SET
-          status = 'generating',
-          txn_id = COALESCE(${txnId}, txn_id),
-          paid_at = COALESCE(paid_at, now())
-        WHERE order_id = ${orderId} AND status = 'pending'
-        RETURNING order_id
-      `) as { order_id: string }[];
-      if (claimed.length === 0) return false;
+      const claimPatch: Partial<BotOrderRow> = {
+        status: "generating",
+        paid_at: paidAtIso,
+      };
+      if (txnId) claimPatch.txn_id = txnId;
+      const claimed = await mongo.botOrders.findOneAndUpdate(
+        { order_id: orderId, status: "pending" },
+        { $set: claimPatch },
+        { returnDocument: "after" },
+      );
+      if (!claimed) return false;
     } catch {
       return false;
     }
@@ -2079,10 +2161,11 @@ async function deliverOrder(
 
   let sellerName: string | null = null;
   if (order.ref_code) {
-    const lkRows = (await sql`
-      SELECT name FROM public.bot_seller_links WHERE code = ${order.ref_code} LIMIT 1
-    `) as { name: string }[];
-    sellerName = lkRows[0]?.name ?? null;
+    const lk = await mongo.botSellerLinks.findOne(
+      { code: order.ref_code },
+      { projection: { name: 1 } },
+    );
+    sellerName = lk?.name ?? null;
   }
 
   const keyLabel = sellerName ? `${sellerName} | ${buyerTag}` : `Bot ${buyerTag}`;
@@ -2090,14 +2173,13 @@ async function deliverOrder(
 
   let keys: string[] = [];
   try {
-    keys = await generateDirectNeonKeys(sql, qty, keyLabel, cfg.keyDays, existingKeys);
+    keys = await generateDirectMongoKeys(mongo, qty, keyLabel, cfg.keyDays, existingKeys);
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    await sql`
-      UPDATE public.bot_orders
-      SET status = 'delivery_failed', delivered_keys = ${JSON.stringify(existingKeys)}::jsonb
-      WHERE order_id = ${orderId}
-    `;
+    await mongo.botOrders.updateOne(
+      { order_id: orderId },
+      { $set: { status: "delivery_failed", delivered_keys: existingKeys } },
+    );
     await sendText(
       cfg.botToken,
       userId,
@@ -2132,14 +2214,10 @@ async function deliverOrder(
     return false;
   }
 
-  await sql`
-    UPDATE public.bot_orders
-    SET
-      status = 'paid',
-      delivered_keys = ${JSON.stringify(keys)}::jsonb,
-      paid_at = COALESCE(paid_at, now())
-    WHERE order_id = ${orderId}
-  `;
+  await mongo.botOrders.updateOne(
+    { order_id: orderId },
+    { $set: { status: "paid", delivered_keys: keys, paid_at: paidAtIso } },
+  );
 
   const siteUrl = cfg.websiteUrl;
   const siteHost = formatWebsiteHost(siteUrl);
@@ -2252,7 +2330,7 @@ async function deliverOrder(
 }
 
 async function notifyUnderpaidOnce(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   cfg: BotConfig,
   order: BotOrderRow,
   paidAmount: number,
@@ -2263,15 +2341,13 @@ async function notifyUnderpaidOnce(
 
   // Close the order as `underpaid` atomically so ZERO key is delivered and poller stops hitting API!
   try {
-    const closed = (await sql`
-      UPDATE public.bot_orders
-      SET
-        status = 'underpaid',
-        txn_id = COALESCE(${txnId}, txn_id)
-      WHERE order_id = ${order.order_id} AND status = 'pending'
-      RETURNING order_id
-    `) as { order_id: string }[];
-    if (closed.length === 0) return;
+    const underPatch: Partial<BotOrderRow> = { status: "underpaid" };
+    if (txnId) underPatch.txn_id = txnId;
+    const closed = await mongo.botOrders.updateOne(
+      { order_id: order.order_id, status: "pending" },
+      { $set: underPatch },
+    );
+    if (closed.modifiedCount === 0) return;
   } catch {
     return;
   }
@@ -2292,7 +2368,7 @@ async function notifyUnderpaidOnce(
     buildExpiredKb(order),
   );
 
-  const supportUrl = await getSupportUrl(sql, cfg);
+  const supportUrl = await getSupportUrl(mongo, cfg);
   const userKb: InlineKeyboard | undefined = supportUrl
     ? { inline_keyboard: [[btnUrl("💬 Contact Support", supportUrl)]] }
     : undefined;
@@ -2336,19 +2412,17 @@ async function notifyUnderpaidOnce(
 }
 
 async function expirePendingOrder(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   cfg: BotConfig,
   order: BotOrderRow,
   reasonText: string,
 ): Promise<boolean> {
-  const expRows = (await sql`
-    UPDATE public.bot_orders
-    SET status = 'expired'
-    WHERE order_id = ${order.order_id} AND status = 'pending'
-    RETURNING order_id
-  `) as { order_id: string }[];
+  const expRes = await mongo.botOrders.updateOne(
+    { order_id: order.order_id, status: "pending" },
+    { $set: { status: "expired" } },
+  );
 
-  if (expRows.length === 0) return false;
+  if (expRes.modifiedCount === 0) return false;
 
   lastGatewayOrderCheckMap.delete(order.order_id);
   underpaidNotifiedOrders.delete(order.order_id);
@@ -2364,7 +2438,7 @@ async function expirePendingOrder(
 }
 
 async function checkSingleOrder(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   cfg: BotConfig,
   order: BotOrderRow,
   source = "gateway-auto",
@@ -2387,15 +2461,15 @@ async function checkSingleOrder(
       Number(order.amount),
     );
     if (st.paid) {
-      const delivered = await deliverOrder(sql, cfg, order, st.txnId, source, false, st.paidAmount);
+      const delivered = await deliverOrder(mongo, cfg, order, st.txnId, source, false, st.paidAmount);
       return { paid: delivered, underpaid: false, paidAmount: st.paidAmount, respMsg: st.respMsg };
     }
     if (st.underpaid) {
-      await notifyUnderpaidOnce(sql, cfg, order, st.paidAmount, st.txnId);
+      await notifyUnderpaidOnce(mongo, cfg, order, st.paidAmount, st.txnId);
       return { paid: false, underpaid: true, paidAmount: st.paidAmount, respMsg: st.respMsg };
     }
     if (st.expired) {
-      await expirePendingOrder(sql, cfg, order, "Gateway Timer Ended");
+      await expirePendingOrder(mongo, cfg, order, "Gateway Timer Ended");
       return {
         paid: false,
         underpaid: false,
@@ -2420,7 +2494,7 @@ async function checkSingleOrder(
 }
 
 async function sendExpiryCountdownWarning(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   cfg: BotConfig,
   order: BotOrderRow,
   stage: "first" | "1m",
@@ -2473,19 +2547,12 @@ async function sendExpiryCountdownWarning(
     }
   }
 
-  if (stage === "first") {
-    await sql`
-      UPDATE public.bot_orders
-      SET warn_first_sent = true, warn_msg_id = COALESCE(${warnMsgId ? String(warnMsgId) : null}::bigint, warn_msg_id)
-      WHERE order_id = ${order.order_id}
-    `;
-  } else {
-    await sql`
-      UPDATE public.bot_orders
-      SET warn_1m_sent = true, warn_msg_id = COALESCE(${warnMsgId ? String(warnMsgId) : null}::bigint, warn_msg_id)
-      WHERE order_id = ${order.order_id}
-    `;
+  const warnPatch: Partial<BotOrderRow> =
+    stage === "first" ? { warn_first_sent: true } : { warn_1m_sent: true };
+  if (warnMsgId) {
+    warnPatch.warn_msg_id = String(warnMsgId);
   }
+  await mongo.botOrders.updateOne({ order_id: order.order_id }, { $set: warnPatch });
 }
 
 export async function pollPendingBotOrders(forcePollNow = false): Promise<{
@@ -2498,14 +2565,13 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
     return { checked: 0, delivered: 0, expired: 0 };
   }
 
-  const sql = await ensureNeonSchema();
-  const cfg = await getEffectiveBotConfig(sql);
-  const pending = (await sql`
-    SELECT * FROM public.bot_orders
-    WHERE status = 'pending'
-    ORDER BY created_at ASC
-    LIMIT 40
-  `) as BotOrderRow[];
+  const mongo = await ensureMongoDb();
+  const cfg = await getEffectiveBotConfig(mongo);
+  const pending = await mongo.botOrders
+    .find({ status: "pending" })
+    .sort({ created_at: 1 })
+    .limit(40)
+    .toArray();
 
   let delivered = 0;
   let expired = 0;
@@ -2523,7 +2589,7 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
     // 1. Expired -> final gateway status check first so last-second payments never get missed!
     if (remainingSec <= 0) {
       try {
-        const res = await checkSingleOrder(sql, cfg, order, "gateway-poller-final");
+        const res = await checkSingleOrder(mongo, cfg, order, "gateway-poller-final");
         if (res.paid) {
           delivered += 1;
           continue;
@@ -2537,7 +2603,7 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
       }
 
       const didExpire = await expirePendingOrder(
-        sql,
+        mongo,
         cfg,
         order,
         `${cfg.orderTimeoutMin}-Min Timer Ended`,
@@ -2551,7 +2617,7 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
     if (forcePollNow || nowMs - lastCheck >= minPollGapMs) {
       lastGatewayOrderCheckMap.set(order.order_id, nowMs);
       try {
-        const res = await checkSingleOrder(sql, cfg, order, "gateway-poller");
+        const res = await checkSingleOrder(mongo, cfg, order, "gateway-poller");
         if (res.paid) {
           delivered += 1;
           continue;
@@ -2567,13 +2633,13 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
 
     // 3. Fire 1-minute urgent warning before expiry
     if (remainingSec <= 65 && !order.warn_1m_sent) {
-      await sendExpiryCountdownWarning(sql, cfg, order, "1m", 1, expiresAt);
+      await sendExpiryCountdownWarning(mongo, cfg, order, "1m", 1, expiresAt);
       continue;
     }
 
     // 4. Fire 2-min (for <=5m QR) or 5-min (for >5m QR) warning before expiry
     if (remainingSec <= firstWarnSec && remainingSec > 70 && !order.warn_first_sent) {
-      await sendExpiryCountdownWarning(sql, cfg, order, "first", firstWarnMins, expiresAt);
+      await sendExpiryCountdownWarning(mongo, cfg, order, "first", firstWarnMins, expiresAt);
     }
   }
 
@@ -2584,7 +2650,7 @@ export async function pollPendingBotOrders(forcePollNow = false): Promise<{
 // Admin Callback Handler (Blue & Red Button Hierarchy + Expandable Article Cards)
 // ============================================================================
 async function handleAdminCallback(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   cfg: BotConfig,
   q: TgCallbackQuery,
 ): Promise<void> {
@@ -2604,22 +2670,22 @@ async function handleAdminCallback(
   const section = parts[1] ?? "home";
 
   if (section !== "bc_go") {
-    await setBotUserState(sql, userId, null, null);
+    await setBotUserState(mongo, userId, null, null);
   }
   await answerCb(cfg.botToken, q.id);
 
   // ---------- HOME ----------
   if (section === "home") {
-    const { text, kb } = await adminHomeUi(sql);
+    const { text, kb } = await adminHomeUi(mongo);
     await editOrSend(cfg.botToken, chatId, msgId, text, kb);
     return;
   }
 
   // ---------- DETAILED STATS ----------
   if (section === "stats") {
-    const st = await getGlobalStats(sql);
+    const st = await getGlobalStats(mongo);
     const conv = st.total_users > 0 ? (st.total_buyers / st.total_users) * 100 : 0;
-    const links = await listSellerLinksWithStats(sql);
+    const links = await listSellerLinksWithStats(mongo);
     const topLinks = [...links].sort((a, b) => b.total_revenue - a.total_revenue).slice(0, 5);
 
     const topLines =
@@ -2662,11 +2728,8 @@ async function handleAdminCallback(
 
   // ---------- BROADCAST ----------
   if (section === "bc") {
-    const cntRows = (await sql`SELECT COUNT(*)::int AS cnt FROM public.bot_users`) as {
-      cnt: number;
-    }[];
-    const total = cntRows[0]?.cnt ?? 0;
-    await setBotUserState(sql, userId, "broadcast_content", null);
+    const total = await mongo.botUsers.countDocuments({});
+    await setBotUserState(mongo, userId, "broadcast_content", null);
 
     await editOrSend(
       cfg.botToken,
@@ -2683,11 +2746,12 @@ async function handleAdminCallback(
   }
 
   if (section === "bc_go") {
-    const uRows = (await sql`
-      SELECT state_data FROM public.bot_users WHERE user_id = ${String(userId)}::bigint LIMIT 1
-    `) as { state_data: Record<string, unknown> | null }[];
-    const stateData = uRows[0]?.state_data ?? null;
-    await setBotUserState(sql, userId, null, null);
+    const uDoc = await mongo.botUsers.findOne(
+      { user_id: String(userId) },
+      { projection: { state_data: 1 } },
+    );
+    const stateData = uDoc?.state_data ?? null;
+    await setBotUserState(mongo, userId, null, null);
 
     const srcChat = stateData?.["bc_chat_id"];
     const srcMsg = stateData?.["bc_message_id"];
@@ -2698,9 +2762,10 @@ async function handleAdminCallback(
       return;
     }
 
-    const targets = (await sql`
-      SELECT user_id FROM public.bot_users ORDER BY first_seen ASC
-    `) as { user_id: string }[];
+    const targets = await mongo.botUsers
+      .find({}, { projection: { user_id: 1 } })
+      .sort({ first_seen: 1 })
+      .toArray();
     const total = targets.length;
     let completed = 0;
     let failed = 0;
@@ -2739,9 +2804,9 @@ async function handleAdminCallback(
       } else {
         failed += 1;
         if (res.error_code === 403) {
-          await sql`
-            UPDATE public.bot_users SET is_blocked = true WHERE user_id = ${targetId}::bigint
-          `.catch(() => {});
+          await mongo.botUsers
+            .updateOne({ user_id: targetId }, { $set: { is_blocked: true } })
+            .catch(() => {});
         }
       }
 
@@ -2785,7 +2850,7 @@ async function handleAdminCallback(
 
   // ---------- SELLER / TEAM LINKS ----------
   if (section === "links") {
-    const links = await listSellerLinksWithStats(sql);
+    const links = await listSellerLinksWithStats(mongo);
     const teamBuyers = links.reduce((acc, l) => acc + l.total_buyers, 0);
     const teamRev = links.reduce((acc, l) => acc + l.total_revenue, 0);
 
@@ -2823,7 +2888,7 @@ async function handleAdminCallback(
   }
 
   if (section === "link_new") {
-    await setBotUserState(sql, userId, "seller_link_name", null);
+    await setBotUserState(mongo, userId, "seller_link_name", null);
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -2838,7 +2903,7 @@ async function handleAdminCallback(
   }
 
   if (section === "links_report") {
-    const links = await listSellerLinksWithStats(sql);
+    const links = await listSellerLinksWithStats(mongo);
     if (links.length === 0) {
       await editOrSend(cfg.botToken, chatId, msgId, "📈 No active seller links yet.", {
         inline_keyboard: [[btnRed("❌ Back", "adm:links")]],
@@ -2879,7 +2944,7 @@ async function handleAdminCallback(
 
   if (section === "link_view" && parts[2]) {
     const code = parts[2];
-    const st = await getSellerLinkStats(sql, code);
+    const st = await getSellerLinkStats(mongo, code);
     if (!st) {
       await editOrSend(cfg.botToken, chatId, msgId, "⚠️ Seller link not found.", {
         inline_keyboard: [[btnRed("❌ Back", "adm:links")]],
@@ -2925,9 +2990,8 @@ async function handleAdminCallback(
 
   if (section === "link_buyers" && parts[2]) {
     const code = parts[2];
-    const lkRows = (await sql`
-      SELECT name FROM public.bot_seller_links WHERE code = ${code} LIMIT 1
-    `) as { name: string }[];
+    const lkRow = await mongo.botSellerLinks.findOne({ code }, { projection: { name: 1 } });
+    const lkRows = lkRow ? [lkRow] : [];
     if (!lkRows[0]) {
       await editOrSend(cfg.botToken, chatId, msgId, "⚠️ Seller link not found.", {
         inline_keyboard: [[btnRed("❌ Back", "adm:links")]],
@@ -2935,20 +2999,11 @@ async function handleAdminCallback(
       return;
     }
 
-    const buyers = (await sql`
-      SELECT order_id, user_id, username, quantity, amount, paid_at
-      FROM public.bot_orders
-      WHERE ref_code = ${code} AND status = 'paid'
-      ORDER BY paid_at DESC
-      LIMIT 15
-    `) as {
-      order_id: string;
-      user_id: string;
-      username: string | null;
-      quantity: number;
-      amount: string;
-      paid_at: string | null;
-    }[];
+    const buyers = await mongo.botOrders
+      .find({ ref_code: code, status: "paid" })
+      .sort({ paid_at: -1 })
+      .limit(15)
+      .toArray();
 
     const body =
       buyers.length === 0
@@ -2977,7 +3032,7 @@ async function handleAdminCallback(
 
   if (section === "link_del" && parts[2]) {
     const code = parts[2];
-    await sql`UPDATE public.bot_seller_links SET is_active = false WHERE code = ${code}`;
+    await mongo.botSellerLinks.updateOne({ code }, { $set: { is_active: false } });
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -2991,11 +3046,11 @@ async function handleAdminCallback(
   // ---------- ORDERS ----------
   if (section === "orders") {
     const filt = parts[2] ?? "all";
-    const rows = (
-      filt === "all"
-        ? await sql`SELECT * FROM public.bot_orders ORDER BY created_at DESC LIMIT 10`
-        : await sql`SELECT * FROM public.bot_orders WHERE status = ${filt} ORDER BY created_at DESC LIMIT 10`
-    ) as BotOrderRow[];
+    const rows = await mongo.botOrders
+      .find(filt === "all" ? {} : { status: filt })
+      .sort({ created_at: -1 })
+      .limit(10)
+      .toArray();
 
     const titles: Record<string, string> = {
       all: "ALL RECENT ORDERS",
@@ -3049,10 +3104,7 @@ async function handleAdminCallback(
 
   if (section === "ord" && parts[2]) {
     const orderId = parts[2];
-    const rows = (await sql`
-      SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-    `) as BotOrderRow[];
-    const o = rows[0];
+    const o = await mongo.botOrders.findOne({ order_id: orderId });
     if (!o) {
       await editOrSend(cfg.botToken, chatId, msgId, "⚠️ Order not found.", {
         inline_keyboard: [[btnRed("❌ Back", "adm:orders:all")]],
@@ -3063,10 +3115,8 @@ async function handleAdminCallback(
     const keys = parseOrderKeys(o);
     let refStr = "Direct";
     if (o.ref_code) {
-      const lk = (await sql`
-        SELECT name FROM public.bot_seller_links WHERE code = ${o.ref_code} LIMIT 1
-      `) as { name: string }[];
-      refStr = lk[0] ? `${lk[0].name} (${o.ref_code})` : o.ref_code;
+      const lk = await mongo.botSellerLinks.findOne({ code: o.ref_code }, { projection: { name: 1 } });
+      refStr = lk ? `${lk.name} (${o.ref_code})` : o.ref_code;
     }
 
     const text =
@@ -3103,10 +3153,7 @@ async function handleAdminCallback(
 
   if (section === "approve" && parts[2]) {
     const orderId = parts[2];
-    const rows = (await sql`
-      SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-    `) as BotOrderRow[];
-    const order = rows[0];
+    const order = await mongo.botOrders.findOne({ order_id: orderId });
     if (!order) {
       await editOrSend(cfg.botToken, chatId, msgId, "⚠️ Order not found.");
       return;
@@ -3121,11 +3168,12 @@ async function handleAdminCallback(
       );
       return;
     }
-    await sql`UPDATE public.bot_orders SET status = 'pending' WHERE order_id = ${orderId}`;
-    const refreshed = (await sql`
-      SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-    `) as BotOrderRow[];
-    const ok = await deliverOrder(sql, cfg, refreshed[0]!, null, `manual by ${userId}`);
+    const refreshed = await mongo.botOrders.findOneAndUpdate(
+      { order_id: orderId },
+      { $set: { status: "pending" } },
+      { returnDocument: "after" },
+    );
+    const ok = await deliverOrder(mongo, cfg, refreshed ?? { ...order, status: "pending" }, null, `manual by ${userId}`);
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -3140,15 +3188,12 @@ async function handleAdminCallback(
 
   if (section === "retry" && parts[2]) {
     const orderId = parts[2];
-    const rows = (await sql`
-      SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-    `) as BotOrderRow[];
-    const order = rows[0];
+    const order = await mongo.botOrders.findOne({ order_id: orderId });
     if (!order) {
       await editOrSend(cfg.botToken, chatId, msgId, "⚠️ Order not found.");
       return;
     }
-    const ok = await deliverOrder(sql, cfg, order, order.txn_id, `retry by ${userId}`, true);
+    const ok = await deliverOrder(mongo, cfg, order, order.txn_id, `retry by ${userId}`, true);
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -3163,10 +3208,8 @@ async function handleAdminCallback(
 
   if ((section === "gw" || section === "paytm" || section === "payu" || section === "cf") && parts[2]) {
     const orderId = parts[2];
-    const rows = (await sql`
-      SELECT amount FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-    `) as { amount: string }[];
-    const expected = rows[0] ? Number(rows[0].amount) : cfg.singlePrice;
+    const ordRow = await mongo.botOrders.findOne({ order_id: orderId }, { projection: { amount: 1 } });
+    const expected = ordRow ? Number(ordRow.amount) : cfg.singlePrice;
     const st = await fetchGatewayOrderStatus(toGatewayConfig(cfg), orderId, expected);
     const masked = cfg.gatewayApiKey ? st.raw.split(cfg.gatewayApiKey).join("***KEY***") : st.raw;
     await editOrSend(
@@ -3190,7 +3233,7 @@ async function handleAdminCallback(
 
   // ---------- LIVE PRICING (SYNCED WITH WEBSITE & BOT) ----------
   if (section === "pricing") {
-    const liveCfg = await getEffectiveBotConfig(sql);
+    const liveCfg = await getEffectiveBotConfig(mongo);
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -3217,7 +3260,7 @@ async function handleAdminCallback(
   }
 
   if (section === "price_single") {
-    await setBotUserState(sql, userId, "admin_price_single", null);
+    await setBotUserState(mongo, userId, "admin_price_single", null);
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -3232,7 +3275,7 @@ async function handleAdminCallback(
   }
 
   if (section === "price_bulk") {
-    await setBotUserState(sql, userId, "admin_price_bulk", null);
+    await setBotUserState(mongo, userId, "admin_price_bulk", null);
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -3262,7 +3305,7 @@ async function handleAdminCallback(
       `⚙️ <b>SYSTEM HEALTH &amp; CONFIG</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━\n\n` +
         `<blockquote>` +
-        `💾 <b>Database:</b> ✅ Neon PostgreSQL (Direct Key Sync)\n` +
+        `💾 <b>Database:</b> ✅ MongoDB Atlas (Direct Key Sync)\n` +
         `📡 <b>Webhook:</b> <code>${esc(whUrl)}</code>\n` +
         `📥 <b>Pending Updates:</b> ${pendingCnt}\n` +
         `💳 <b>Gateway:</b> AutoQR UPI Gateway (${cfg.gatewayPrefillAmount ? "Auto Amount" : "Manual Amount"})\n` +
@@ -3330,9 +3373,9 @@ async function handleAdminCallback(
 
   if (section === "videos") {
     const [buyRef, andRef, iosRef] = await Promise.all([
-      getVideoRef(sql, "how_to_buy"),
-      getVideoRef(sql, "after_key_android"),
-      getVideoRef(sql, "after_key_ios"),
+      getVideoRef(mongo, "how_to_buy"),
+      getVideoRef(mongo, "after_key_android"),
+      getVideoRef(mongo, "after_key_ios"),
     ]);
 
     const fmtRef = (ref: string) => {
@@ -3378,7 +3421,7 @@ async function handleAdminCallback(
       return;
     }
     const meta = VIDEO_SLOTS[rawSlot];
-    await setBotUserState(sql, userId, `admin_video_${rawSlot}`, null);
+    await setBotUserState(mongo, userId, `admin_video_${rawSlot}`, null);
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -3396,13 +3439,13 @@ async function handleAdminCallback(
 
   if (section === "vid_test") {
     const buyOk = await sendTutorialVideo(
-      sql,
+      mongo,
       cfg.botToken,
       chatId,
       "how_to_buy",
       `▶️ <b>PREVIEW: How to Buy (/start Video)</b>`,
     );
-    const { androidSent } = await sendAfterKeySetupVideos(sql, cfg.botToken, chatId, cfg.websiteUrl);
+    const { androidSent } = await sendAfterKeySetupVideos(mongo, cfg.botToken, chatId, cfg.websiteUrl);
     if (!buyOk || !androidSent) {
       await sendText(
         cfg.botToken,
@@ -3416,13 +3459,13 @@ async function handleAdminCallback(
   }
 
   if (section === "settings") {
-    const liveCfg = await getEffectiveBotConfig(sql);
+    const liveCfg = await getEffectiveBotConfig(mongo);
     await renderLogsAndSudoSettings(cfg.botToken, chatId, msgId, userId, liveCfg);
     return;
   }
 
   if (section === "set_logs") {
-    await setBotUserState(sql, userId, "admin_set_logs_group", null);
+    await setBotUserState(mongo, userId, "admin_set_logs_group", null);
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -3445,23 +3488,23 @@ async function handleAdminCallback(
   }
 
   if (section === "toggle_logs_dm") {
-    const liveCfg = await getEffectiveBotConfig(sql);
+    const liveCfg = await getEffectiveBotConfig(mongo);
     const nextVal = !liveCfg.logsAlsoDm;
-    await saveAppSetting(sql, "bot_logs_also_dm", nextVal ? "true" : "false");
-    const updatedCfg = await getEffectiveBotConfig(sql);
+    await saveAppSetting(mongo, "bot_logs_also_dm", nextVal ? "true" : "false");
+    const updatedCfg = await getEffectiveBotConfig(mongo);
     await renderLogsAndSudoSettings(cfg.botToken, chatId, msgId, userId, updatedCfg);
     return;
   }
 
   if (section === "clear_logs") {
-    await clearLogsGroupConfig(sql);
-    const updatedCfg = await getEffectiveBotConfig(sql);
+    await clearLogsGroupConfig(mongo);
+    const updatedCfg = await getEffectiveBotConfig(mongo);
     await renderLogsAndSudoSettings(cfg.botToken, chatId, msgId, userId, updatedCfg);
     return;
   }
 
   if (section === "test_logs") {
-    const liveCfg = await getEffectiveBotConfig(sql);
+    const liveCfg = await getEffectiveBotConfig(mongo);
     if (!liveCfg.logsGroupId) {
       await editOrSend(
         cfg.botToken,
@@ -3499,7 +3542,7 @@ async function handleAdminCallback(
   }
 
   if (section === "sudo") {
-    const liveCfg = await getEffectiveBotConfig(sql);
+    const liveCfg = await getEffectiveBotConfig(mongo);
     await renderSudoManager(cfg.botToken, chatId, msgId, userId, liveCfg);
     return;
   }
@@ -3511,7 +3554,7 @@ async function handleAdminCallback(
       });
       return;
     }
-    await setBotUserState(sql, userId, "admin_sudo_add", null);
+    await setBotUserState(mongo, userId, "admin_sudo_add", null);
     await editOrSend(
       cfg.botToken,
       chatId,
@@ -3533,10 +3576,10 @@ async function handleAdminCallback(
       return;
     }
     const targetId = parts[2].trim();
-    const liveCfg = await getEffectiveBotConfig(sql);
+    const liveCfg = await getEffectiveBotConfig(mongo);
     liveCfg.sudoIds.delete(targetId);
-    await saveSudoIds(sql, liveCfg.sudoIds);
-    const updatedCfg = await getEffectiveBotConfig(sql);
+    await saveSudoIds(mongo, liveCfg.sudoIds);
+    const updatedCfg = await getEffectiveBotConfig(mongo);
     await renderSudoManager(cfg.botToken, chatId, msgId, userId, updatedCfg);
     return;
   }
@@ -3649,15 +3692,12 @@ async function renderSudoManager(
 }
 
 async function sendOrderInspectorById(
-  sql: NeonQueryFunction<false, false>,
+  mongo: MongoCollections,
   cfg: BotConfig,
   chatId: number | string,
   orderId: string,
 ): Promise<void> {
-  const rows = (await sql`
-    SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-  `) as BotOrderRow[];
-  const o = rows[0];
+  const o = await mongo.botOrders.findOne({ order_id: orderId });
   if (!o) {
     await sendText(cfg.botToken, chatId, "⚠️ Order not found.", {
       inline_keyboard: [[btnRed("❌ Back to Orders", "adm:orders:all")]],
@@ -3668,10 +3708,8 @@ async function sendOrderInspectorById(
   const keys = parseOrderKeys(o);
   let refStr = "Direct";
   if (o.ref_code) {
-    const lk = (await sql`
-      SELECT name FROM public.bot_seller_links WHERE code = ${o.ref_code} LIMIT 1
-    `) as { name: string }[];
-    refStr = lk[0] ? `${lk[0].name} (${o.ref_code})` : o.ref_code;
+    const lk = await mongo.botSellerLinks.findOne({ code: o.ref_code }, { projection: { name: 1 } });
+    refStr = lk ? `${lk.name} (${o.ref_code})` : o.ref_code;
   }
 
   const text =
@@ -3715,8 +3753,8 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
   const baseCfg = getBotConfig();
   if (!baseCfg.botToken) return;
 
-  const sql = await ensureNeonSchema();
-  const cfg = await getEffectiveBotConfig(sql);
+  const mongo = await ensureMongoDb();
+  const cfg = await getEffectiveBotConfig(mongo);
 
   // ---------------- CALLBACK QUERIES ----------------
   if (update.callback_query) {
@@ -3736,10 +3774,10 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       rawMsgText.includes("BULK ORDER DELIVERED!");
     const msgId = isMediaMessage || isProtectedKeyMsg ? undefined : q.message?.message_id;
 
-    await upsertBotUser(sql, user);
+    await upsertBotUser(mongo, user);
 
     if (data.startsWith("adm:")) {
-      await handleAdminCallback(sql, cfg, q);
+      await handleAdminCallback(mongo, cfg, q);
       return;
     }
 
@@ -3755,7 +3793,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       userLastCbAtMap.set(cbUid, cbNow);
     }
 
-    await setBotUserState(sql, user.id, null, null);
+    await setBotUserState(mongo, user.id, null, null);
 
     if (data.startsWith("menu:")) {
       const action = data.slice(5);
@@ -3768,7 +3806,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       }
 
       if (action === "home_new") {
-        const supportUrl = await getSupportUrl(sql, cfg);
+        const supportUrl = await getSupportUrl(mongo, cfg);
         await sendText(
           cfg.botToken,
           chatId,
@@ -3779,7 +3817,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       }
 
       if (action === "home") {
-        const supportUrl = await getSupportUrl(sql, cfg);
+        const supportUrl = await getSupportUrl(mongo, cfg);
         await editOrSend(
           cfg.botToken,
           chatId,
@@ -3809,7 +3847,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       }
 
       if (action === "guide") {
-        const supportUrl = await getSupportUrl(sql, cfg);
+        const supportUrl = await getSupportUrl(mongo, cfg);
         const { text, kb } = guideArticleUi(cfg, supportUrl);
         await editOrSend(cfg.botToken, chatId, msgId, text, kb);
         return;
@@ -3817,7 +3855,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
 
       if (action === "vid_buy") {
         const sent = await sendTutorialVideo(
-          sql,
+          mongo,
           cfg.botToken,
           chatId,
           "how_to_buy",
@@ -3835,7 +3873,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           inline_keyboard: [[btnUrl("🌐 Open Website", cfg.websiteUrl, "primary")]],
         };
         const sent = await sendTutorialVideo(
-          sql,
+          mongo,
           cfg.botToken,
           chatId,
           "after_key_android",
@@ -3858,7 +3896,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           inline_keyboard: [[btnUrl("🌐 Open Website", cfg.websiteUrl, "primary")]],
         };
         const sent = await sendTutorialVideo(
-          sql,
+          mongo,
           cfg.botToken,
           chatId,
           "after_key_ios",
@@ -3884,7 +3922,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
 
       if (action === "bulk_custom" || action === "bulk_custom_k") {
         const backAction = action === "bulk_custom_k" ? "menu:bulk_k" : "menu:bulk";
-        await setBotUserState(sql, user.id, "bulk_custom_qty", null);
+        await setBotUserState(mongo, user.id, "bulk_custom_qty", null);
         await editOrSend(
           cfg.botToken,
           chatId,
@@ -3897,12 +3935,11 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       }
 
       if (action === "orders") {
-        const rows = (await sql`
-          SELECT * FROM public.bot_orders
-          WHERE user_id = ${String(user.id)}::bigint AND status = 'paid'
-          ORDER BY paid_at DESC
-          LIMIT 8
-        `) as BotOrderRow[];
+        const rows = await mongo.botOrders
+          .find({ user_id: String(user.id), status: "paid" })
+          .sort({ paid_at: -1 })
+          .limit(8)
+          .toArray();
 
         if (rows.length === 0) {
           await editOrSend(
@@ -3970,16 +4007,13 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
 
     if (data.startsWith("buy:")) {
       const qty = Math.max(1, Number(data.slice(4)) || 1);
-      await sendPaymentQr(sql, cfg, user, qty, q.id);
+      await sendPaymentQr(mongo, cfg, user, qty, q.id);
       return;
     }
 
     if (data.startsWith("dl:")) {
       const orderId = data.slice(3);
-      const rows = (await sql`
-        SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-      `) as BotOrderRow[];
-      const order = rows[0];
+      const order = await mongo.botOrders.findOne({ order_id: orderId });
       if (!order || order.status !== "paid") {
         await answerCb(cfg.botToken, q.id, "Order not found.", true);
         return;
@@ -4033,10 +4067,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         }
       }
 
-      const rows = (await sql`
-        SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-      `) as BotOrderRow[];
-      const order = rows[0];
+      const order = await mongo.botOrders.findOne({ order_id: orderId });
       if (!order || order.user_id !== String(user.id)) {
         await answerCb(cfg.botToken, q.id, "Order not found.", true);
         return;
@@ -4047,7 +4078,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       }
 
       userLastManualCheckMap.set(chkKey, nowMs);
-      const chk = await checkSingleOrder(sql, cfg, order, "gateway-user-check");
+      const chk = await checkSingleOrder(mongo, cfg, order, "gateway-user-check");
       if (chk.paid) {
         await answerCb(cfg.botToken, q.id, "✅ Payment verified! Delivering your key...");
       } else if (chk.underpaid) {
@@ -4084,20 +4115,16 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       }
       activeCancelOrders.add(orderId);
       try {
-        const cancelled = (await sql`
-          UPDATE public.bot_orders
-          SET status = 'cancelled'
-          WHERE order_id = ${orderId}
-            AND user_id = ${String(user.id)}::bigint
-            AND status = 'pending'
-          RETURNING *
-        `) as BotOrderRow[];
+        const ord = await mongo.botOrders.findOneAndUpdate(
+          { order_id: orderId, user_id: String(user.id), status: "pending" },
+          { $set: { status: "cancelled" } },
+          { returnDocument: "after" },
+        );
         await answerCb(
           cfg.botToken,
           q.id,
-          cancelled.length > 0 ? "❌ Order cancelled" : "Order already closed",
+          ord ? "❌ Order cancelled" : "Order already closed",
         );
-        const ord = cancelled[0];
         if (ord) {
           lastGatewayOrderCheckMap.delete(ord.order_id);
           underpaidNotifiedOrders.delete(ord.order_id);
@@ -4144,7 +4171,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
           ? msg.message_thread_id
           : null;
 
-      await saveLogsGroupConfig(sql, targetChatId, targetTitle, targetTopicId);
+      await saveLogsGroupConfig(mongo, targetChatId, targetTitle, targetTopicId);
       await sendText(
         cfg.botToken,
         msg.chat.id,
@@ -4165,7 +4192,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
     }
 
     if (gCmd === "/unsetlog" || gCmd === "/unsetloggroup" || gCmd === "/clearlog") {
-      await clearLogsGroupConfig(sql);
+      await clearLogsGroupConfig(mongo);
       await sendText(
         cfg.botToken,
         msg.chat.id,
@@ -4200,30 +4227,30 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         userLastStartAtMap.set(startUid, startNow);
       }
       const { refCode, intent } = parseStartArg(args[0] ?? "", cfg);
-      await upsertBotUser(sql, user, refCode);
-      await setBotUserState(sql, user.id, null, null);
+      await upsertBotUser(mongo, user, refCode);
+      await setBotUserState(mongo, user.id, null, null);
 
       if (intent.startsWith("adm_ord_") && isAdminUser(user.id, cfg)) {
         const targetOrderId = intent.slice(8);
-        await sendOrderInspectorById(sql, cfg, user.id, targetOrderId);
+        await sendOrderInspectorById(mongo, cfg, user.id, targetOrderId);
         return;
       }
 
       if (intent === "buy_1") {
-        await sendPaymentQr(sql, cfg, user, 1);
+        await sendPaymentQr(mongo, cfg, user, 1);
         return;
       }
       if (intent.startsWith("bulk_")) {
         const qty = Number(intent.slice(5)) || cfg.bulkMin;
-        await sendPaymentQr(sql, cfg, user, qty);
+        await sendPaymentQr(mongo, cfg, user, qty);
         return;
       }
 
-      const supportUrl = await getSupportUrl(sql, cfg);
+      const supportUrl = await getSupportUrl(mongo, cfg);
       const wText = welcomeText(user.first_name, cfg);
       const wKb = mainMenuKb(user.id, cfg, supportUrl);
       const sentVideo = await sendTutorialVideo(
-        sql,
+        mongo,
         cfg.botToken,
         user.id,
         "how_to_buy",
@@ -4236,19 +4263,21 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       return;
     }
 
-    await upsertBotUser(sql, user);
-    await setBotUserState(sql, user.id, null, null);
+    await upsertBotUser(mongo, user);
+    await setBotUserState(mongo, user.id, null, null);
 
     if (cmd === "/admin" && isAdminUser(user.id, cfg)) {
-      const { text: admText, kb } = await adminHomeUi(sql);
+      const { text: admText, kb } = await adminHomeUi(mongo);
       await sendText(cfg.botToken, user.id, admText, kb);
       return;
     }
 
     if (cmd === "/orders" && isAdminUser(user.id, cfg)) {
-      const rows = (await sql`
-        SELECT * FROM public.bot_orders ORDER BY created_at DESC LIMIT 10
-      `) as BotOrderRow[];
+      const rows = await mongo.botOrders
+        .find({})
+        .sort({ created_at: -1 })
+        .limit(10)
+        .toArray();
       if (rows.length === 0) {
         await sendText(cfg.botToken, user.id, "No orders yet.");
         return;
@@ -4273,10 +4302,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         await sendText(cfg.botToken, user.id, "Usage: <code>/approve ORDER_ID</code>");
         return;
       }
-      const rows = (await sql`
-        SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-      `) as BotOrderRow[];
-      const order = rows[0];
+      const order = await mongo.botOrders.findOne({ order_id: orderId });
       if (!order) {
         await sendText(cfg.botToken, user.id, "Order not found.");
         return;
@@ -4285,11 +4311,12 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         await sendText(cfg.botToken, user.id, "Already paid and delivered.");
         return;
       }
-      await sql`UPDATE public.bot_orders SET status = 'pending' WHERE order_id = ${orderId}`;
-      const refreshed = (await sql`
-        SELECT * FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-      `) as BotOrderRow[];
-      const ok = await deliverOrder(sql, cfg, refreshed[0]!, null, `manual by ${user.id}`);
+      const refreshed = await mongo.botOrders.findOneAndUpdate(
+        { order_id: orderId },
+        { $set: { status: "pending" } },
+        { returnDocument: "after" },
+      );
+      const ok = await deliverOrder(mongo, cfg, refreshed ?? { ...order, status: "pending" }, null, `manual by ${user.id}`);
       await sendText(cfg.botToken, user.id, ok ? "✅ Delivered." : "❌ Key delivery failed.");
       return;
     }
@@ -4300,10 +4327,8 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         await sendText(cfg.botToken, user.id, "Usage: <code>/check ORDER_ID</code>");
         return;
       }
-      const rows = (await sql`
-        SELECT amount FROM public.bot_orders WHERE order_id = ${orderId} LIMIT 1
-      `) as { amount: string }[];
-      const expected = rows[0] ? Number(rows[0].amount) : cfg.singlePrice;
+      const ordRow = await mongo.botOrders.findOne({ order_id: orderId }, { projection: { amount: 1 } });
+      const expected = ordRow ? Number(ordRow.amount) : cfg.singlePrice;
       const st = await fetchGatewayOrderStatus(toGatewayConfig(cfg), orderId, expected);
       const masked = cfg.gatewayApiKey ? st.raw.split(cfg.gatewayApiKey).join("***KEY***") : st.raw;
       await sendText(
@@ -4318,7 +4343,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
   }
 
   // Interactive non-command input (custom bulk qty, seller link name, broadcast message)
-  const uRow = await upsertBotUser(sql, user);
+  const uRow = await upsertBotUser(mongo, user);
   const state = uRow.pending_state;
   if (!state) return;
 
@@ -4340,13 +4365,13 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       );
       return;
     }
-    await setBotUserState(sql, user.id, null, null);
-    await sendPaymentQr(sql, cfg, user, qty);
+    await setBotUserState(mongo, user.id, null, null);
+    await sendPaymentQr(mongo, cfg, user, qty);
     return;
   }
 
   if (!isAdminUser(user.id, cfg)) {
-    await setBotUserState(sql, user.id, null, null);
+    await setBotUserState(mongo, user.id, null, null);
     return;
   }
 
@@ -4364,16 +4389,15 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       await sendText(cfg.botToken, user.id, "⚠️ Price must be between ₹1 and ₹1,00,000.");
       return;
     }
-    await setBotUserState(sql, user.id, null, null);
+    await setBotUserState(mongo, user.id, null, null);
     const settingKey = state === "admin_price_single" ? "single_price" : "bulk_price";
-    await sql`
-      INSERT INTO public.app_settings (key, value, updated_at)
-      VALUES (${settingKey}, ${String(newVal)}, now())
-      ON CONFLICT (key)
-      DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
-    `;
-    const updatedCfg = await getEffectiveBotConfig(sql);
-    await logAuditEvent(sql, {
+    await mongo.appSettings.updateOne(
+      { key: settingKey },
+      { $set: { key: settingKey, value: String(newVal), updated_at: new Date().toISOString() } },
+      { upsert: true },
+    );
+    const updatedCfg = await getEffectiveBotConfig(mongo);
+    await logAuditEvent(mongo, {
       eventType: "pricing_updated",
       actor: "admin",
       severity: "info",
@@ -4412,20 +4436,23 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       );
       return;
     }
-    await setBotUserState(sql, user.id, null, null);
+    await setBotUserState(mongo, user.id, null, null);
 
     let code = "";
     for (let attempt = 0; attempt < 10; attempt += 1) {
       const candidate = generateSellerCode();
       try {
-        await sql`
-          INSERT INTO public.bot_seller_links (code, name, created_by, is_active)
-          VALUES (${candidate}, ${cleanName}, ${String(user.id)}::bigint, true)
-        `;
+        await mongo.botSellerLinks.insertOne({
+          code: candidate,
+          name: cleanName,
+          created_by: String(user.id),
+          created_at: new Date().toISOString(),
+          is_active: true,
+        });
         code = candidate;
         break;
       } catch (err) {
-        if ((err as { code?: string })?.code === "23505") continue;
+        if (isMongoDuplicateKeyError(err)) continue;
         throw err;
       }
     }
@@ -4483,8 +4510,8 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       return;
     }
 
-    await setBotUserState(sql, user.id, null, null);
-    await saveVideoRef(sql, slot, refToSave);
+    await setBotUserState(mongo, user.id, null, null);
+    await saveVideoRef(mongo, slot, refToSave);
     const meta = VIDEO_SLOTS[slot];
 
     await sendText(
@@ -4495,7 +4522,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
         `<blockquote>` +
         `▶️ <b>Slot:</b> ${esc(meta.label)}\n` +
         `🔗 <b>Source:</b> <code>${esc(refToSave.length > 60 ? `${refToSave.slice(0, 32)}...` : refToSave)}</code>\n` +
-        `📡 <b>Status:</b> Saved to Neon DB &amp; active immediately` +
+        `📡 <b>Status:</b> Saved to MongoDB &amp; active immediately` +
         `</blockquote>`,
       {
         inline_keyboard: [
@@ -4574,16 +4601,16 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       return;
     }
 
-    await setBotUserState(sql, user.id, null, null);
-    await saveLogsGroupConfig(sql, parsedChatId, parsedTitle || "Logs Group", parsedTopicId);
-    const updatedCfg = await getEffectiveBotConfig(sql);
+    await setBotUserState(mongo, user.id, null, null);
+    await saveLogsGroupConfig(mongo, parsedChatId, parsedTitle || "Logs Group", parsedTopicId);
+    const updatedCfg = await getEffectiveBotConfig(mongo);
     await renderLogsAndSudoSettings(cfg.botToken, user.id, undefined, user.id, updatedCfg);
     return;
   }
 
   if (state === "admin_sudo_add") {
     if (!isOwnerUser(user.id, cfg)) {
-      await setBotUserState(sql, user.id, null, null);
+      await setBotUserState(mongo, user.id, null, null);
       return;
     }
     const cleanId = text.replace(/[^\d]/g, "");
@@ -4596,26 +4623,23 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       );
       return;
     }
-    await setBotUserState(sql, user.id, null, null);
-    const liveCfg = await getEffectiveBotConfig(sql);
+    await setBotUserState(mongo, user.id, null, null);
+    const liveCfg = await getEffectiveBotConfig(mongo);
     if (!liveCfg.ownerIds.has(cleanId)) {
       liveCfg.sudoIds.add(cleanId);
-      await saveSudoIds(sql, liveCfg.sudoIds);
+      await saveSudoIds(mongo, liveCfg.sudoIds);
     }
-    const updatedCfg = await getEffectiveBotConfig(sql);
+    const updatedCfg = await getEffectiveBotConfig(mongo);
     await renderSudoManager(cfg.botToken, user.id, undefined, user.id, updatedCfg);
     return;
   }
 
   if (state === "broadcast_content") {
-    await setBotUserState(sql, user.id, "broadcast_confirm", {
+    await setBotUserState(mongo, user.id, "broadcast_confirm", {
       bc_chat_id: msg.chat.id,
       bc_message_id: msg.message_id,
     });
-    const cntRows = (await sql`SELECT COUNT(*)::int AS cnt FROM public.bot_users`) as {
-      cnt: number;
-    }[];
-    const total = cntRows[0]?.cnt ?? 0;
+    const total = await mongo.botUsers.countDocuments({});
 
     await sendText(
       cfg.botToken,
@@ -4685,14 +4709,13 @@ export async function registerTelegramWebhook(origin: string): Promise<{
   const botUsername = await getBotUsername(cfg.botToken);
   if (botUsername) {
     try {
-      const sql = await ensureNeonSchema();
+      const mongo = await ensureMongoDb();
       const botLink = `https://t.me/${botUsername}`;
-      await sql`
-        INSERT INTO public.app_settings (key, value, updated_at)
-        VALUES ('buy_key_bot_url', ${botLink}, now())
-        ON CONFLICT (key)
-        DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
-      `;
+      await mongo.appSettings.updateOne(
+        { key: "buy_key_bot_url" },
+        { $set: { key: "buy_key_bot_url", value: botLink, updated_at: new Date().toISOString() } },
+        { upsert: true },
+      );
     } catch {
       // Non-fatal
     }
